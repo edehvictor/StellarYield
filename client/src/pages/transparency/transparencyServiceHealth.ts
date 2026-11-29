@@ -37,6 +37,19 @@ export interface TransparencyHealthInput {
   smokeTest: SubsystemState;
 }
 
+/**
+ * Configuration identity for a health rollup.
+ *
+ * `configFingerprint` is the fingerprint the current signals were reported
+ * under; `previousConfigFingerprint` is the one the reusable signals were
+ * reported under. When both are present and differ, the previous signals were
+ * observed against a different configuration and must not be reused.
+ */
+export interface TransparencyHealthConfig {
+  configFingerprint?: string;
+  previousConfigFingerprint?: string;
+}
+
 export interface TransparencyHealthSummary {
   overall: OverallHealthState;
   subsystems: TransparencyHealthInput;
