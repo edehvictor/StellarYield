@@ -16,12 +16,34 @@
  *
  * Data is cached for 60 seconds to avoid expensive on-chain queries
  * on every page load.
+ *
+ * Failure behaviour (#1917): a snapshot is validated before it replaces the
+ * cache. If aggregation or validation fails, the previous known-good snapshot
+ * is served unchanged with `status: "degraded"` and a privacy-safe diagnostic
+ * naming the failed stage. Responses never echo raw error text, RPC URLs,
+ * wallets, or stack traces.
  */
 import { Router, type Request, type Response } from "express";
 import {
   failoverIncidentHistoryService,
   FailoverIncidentValidationError,
 } from "../services/failoverIncidentHistoryService";
+import {
+  TRANSPARENCY_SCHEMA_VERSION,
+  TransparencyContextError,
+  checkTransparencyContext,
+  isValidLedgerSequence,
+  normalizeTransparencyNetwork,
+  parseTransparencyExpectation,
+  type TransparencyContext,
+  type TransparencyContextExpectation,
+  type TransparencyNetwork,
+} from "../../../shared/types/transparencyContext";
+import {
+    buildTransparencyDiagnostic,
+    redactDiagnosticText,
+    type TransparencyDiagnostic,
+} from "../../../shared/types/transparencyDiagnostic";
 
 const transparencyRouter = Router();
 
@@ -42,11 +64,22 @@ export interface TransparencySummary {
 
 interface TransparencyData extends TransparencySummary {
     cachedAt: number;
+    context: TransparencyContext;
 }
 
 export type ExternalTransparencySource = () => Promise<unknown> | unknown;
 
+/** Snapshot health as seen by the aggregation stage. */
+type TransparencyStatus = "healthy" | "degraded";
+
+interface TransparencyPayload extends TransparencySummary {
+    status: TransparencyStatus;
+    diagnostics: TransparencyDiagnostic[];
+}
+
 let cache: TransparencyData | null = null;
+/** Most recent snapshot that passed validation; never overwritten by a failure. */
+let lastKnownGood: TransparencyData | null = null;
 let externalDataSource: ExternalTransparencySource | null = null;
 const CACHE_TTL_MS = 60_000; // 60 seconds
 
@@ -97,6 +130,7 @@ function cloneSummaryData(data: TransparencyData): TransparencyData {
         deflationaryRatio: data.deflationaryRatio,
         history: data.history.map((point) => ({ ...point })),
         cachedAt: data.cachedAt,
+        context: { ...data.context },
     };
 }
 
@@ -274,7 +308,215 @@ export function setTransparencyDataSource(source: ExternalTransparencySource | n
  */
 export function resetTransparencyCache(): void {
     cache = null;
+    lastKnownGood = null;
     externalDataSource = null;
+    aggregatorOverride = null;
+}
+
+/** @internal Test seam so failure handling can be exercised without I/O. */
+let aggregatorOverride: (() => Promise<TransparencyData>) | null = null;
+
+function isFiniteNonNegative(value: unknown): value is number {
+    return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
+/**
+ * Validate the shape of an aggregated snapshot before it is cached or served.
+ *
+ * Insufficient or malformed diagnostic context must never replace a previously
+ * valid snapshot, so every field and the derived totals are checked here.
+ */
+export function validateTransparencyData(value: unknown): value is TransparencyData {
+    if (typeof value !== "object" || value === null) return false;
+    const candidate = value as Partial<TransparencyData>;
+
+    if (
+        !isFiniteNonNegative(candidate.totalRevenueLumens) ||
+        !isFiniteNonNegative(candidate.totalBurnedTokens) ||
+        !isFiniteNonNegative(candidate.deflationaryRatio) ||
+        !isFiniteNonNegative(candidate.cachedAt)
+    ) {
+        return false;
+    }
+
+    const context = candidate.context;
+    if (
+        typeof context !== "object" ||
+        context === null ||
+        typeof context.network !== "string" ||
+        !isValidLedgerSequence(context.ledger) ||
+        typeof context.version !== "string"
+    ) {
+        return false;
+    }
+
+    if (!Array.isArray(candidate.history) || candidate.history.length === 0) {
+        return false;
+    }
+
+    for (const point of candidate.history) {
+        if (
+            typeof point !== "object" ||
+            point === null ||
+            typeof (point as TransparencyHistoryPoint).date !== "string" ||
+            (point as TransparencyHistoryPoint).date.length === 0 ||
+            !isFiniteNonNegative((point as TransparencyHistoryPoint).revenue) ||
+            !isFiniteNonNegative((point as TransparencyHistoryPoint).burned)
+        ) {
+            return false;
+        }
+    }
+
+    const revenueSum = candidate.history.reduce((sum, point) => sum + point.revenue, 0);
+    const burnedSum = candidate.history.reduce((sum, point) => sum + point.burned, 0);
+
+    return (
+        Math.abs(revenueSum - candidate.totalRevenueLumens) <= 0.01 &&
+        Math.abs(burnedSum - candidate.totalBurnedTokens) <= 0.01
+    );
+}
+
+function toPayload(
+    data: TransparencyData,
+    status: TransparencyStatus,
+    diagnostics: TransparencyDiagnostic[],
+): TransparencyPayload {
+    const { cachedAt: _omit, ...metrics } = cloneSummaryData(data);
+    return { ...metrics, status, diagnostics };
+}
+
+// ── Network, ledger and version context (#1916) ─────────────────────────
+
+/** Stellar closes a ledger roughly every five seconds. */
+const LEDGER_CLOSE_MS = 5_000;
+
+/**
+ * Network the server reads transparency data for, from the same variables as
+ * the metrics network label. Unset means testnet, matching the client's
+ * default passphrase. A value that is set but not a known network throws, so
+ * a misconfigured server never labels data with a guessed network.
+ */
+export function resolveTransparencyNetwork(env: NodeJS.ProcessEnv = process.env): TransparencyNetwork {
+    const raw = env.NETWORK_PASSPHRASE ?? env.STELLAR_NETWORK_PASSPHRASE ?? env.STELLAR_NETWORK;
+    if (raw === undefined || raw.trim() === "") return "testnet";
+    const network = normalizeTransparencyNetwork(raw);
+    if (!network) {
+        throw new TransparencyContextError(
+            "INVALID_TRANSPARENCY_CONTEXT",
+            "Server network configuration is not a known Stellar network.",
+        );
+    }
+    return network;
+}
+
+/** Ledger estimate for a source that does not report one (the seeded data). */
+export function estimateLedgerFromClock(now: number = Date.now()): number {
+    return Math.floor(now / LEDGER_CLOSE_MS);
+}
+
+/**
+ * Context for a freshly read snapshot. A source that reports its own network
+ * must match the configured one; a source that reports its ledger must report
+ * a valid sequence. Throws TransparencyContextError otherwise.
+ */
+export function resolveSnapshotContext(
+    rawInput: unknown,
+    configuredNetwork: TransparencyNetwork,
+    now: number = Date.now(),
+): TransparencyContext {
+    const record = isPlainObject(rawInput) ? rawInput : {};
+    if (record.network !== undefined) {
+        const reported = normalizeTransparencyNetwork(record.network);
+        if (!reported) {
+            throw new TransparencyContextError(
+                "INVALID_TRANSPARENCY_CONTEXT",
+                "Transparency data source reported an unknown network.",
+            );
+        }
+        if (reported !== configuredNetwork) {
+            throw new TransparencyContextError(
+                "TRANSPARENCY_NETWORK_MISMATCH",
+                `Transparency data source is on ${reported}, but the server is configured for ${configuredNetwork}.`,
+            );
+        }
+    }
+    let ledger: number;
+    if (record.ledger !== undefined) {
+        if (!isValidLedgerSequence(record.ledger)) {
+            throw new TransparencyContextError(
+                "INVALID_TRANSPARENCY_CONTEXT",
+                "Transparency data source reported an invalid ledger sequence.",
+            );
+        }
+        ledger = record.ledger;
+    } else {
+        ledger = estimateLedgerFromClock(now);
+    }
+    return { network: configuredNetwork, ledger, version: TRANSPARENCY_SCHEMA_VERSION };
+}
+
+function readExpectation(req: Request): TransparencyContextExpectation {
+    const pick = (queryKey: string, headerKey: string): unknown => {
+        const q = req.query[queryKey];
+        if (q !== undefined) return Array.isArray(q) ? q[0] : q;
+        return req.headers[headerKey];
+    };
+    return parseTransparencyExpectation({
+        network: pick("network", "x-stellar-network"),
+        version: pick("version", "x-transparency-version"),
+        minLedger: pick("minLedger", "x-min-ledger"),
+    });
+}
+
+function setContextHeaders(res: Response, context: Pick<TransparencyContext, "network" | "version"> & { ledger?: number }): void {
+    res.setHeader("X-Stellar-Network", context.network);
+    res.setHeader("X-Transparency-Version", context.version);
+    if (context.ledger !== undefined) res.setHeader("X-Ledger", String(context.ledger));
+}
+
+function sendContextError(
+    res: Response,
+    error: TransparencyContextError,
+    context?: Partial<TransparencyContext>,
+): void {
+    const status = error.code === "INVALID_TRANSPARENCY_CONTEXT" ? 400 : 409;
+    res.status(status).json({
+        error: error.message,
+        code: error.code,
+        retryable: error.retryable,
+        ...(context ? { context } : {}),
+    });
+}
+
+/**
+ * Reject a write that names a different network from the server's (#1916).
+ * Returns false after answering, so the caller writes nothing.
+ */
+function assertWriteNetwork(req: Request, res: Response): boolean {
+    const bodyNetwork = isPlainObject(req.body) ? req.body.network : undefined;
+    const raw = req.headers["x-stellar-network"] ?? bodyNetwork;
+    let expectation: TransparencyContextExpectation;
+    let network: TransparencyNetwork;
+    try {
+        expectation = parseTransparencyExpectation({ network: raw });
+        network = resolveTransparencyNetwork();
+    } catch (error) {
+        if (error instanceof TransparencyContextError) {
+            sendContextError(res, error);
+            return false;
+        }
+        throw error;
+    }
+    const check = checkTransparencyContext(
+        { network, ledger: 0, version: TRANSPARENCY_SCHEMA_VERSION },
+        { network: expectation.network },
+    );
+    if (!check.ok) {
+        sendContextError(res, check.error, { network, version: TRANSPARENCY_SCHEMA_VERSION });
+        return false;
+    }
+    setContextHeaders(res, { network, version: TRANSPARENCY_SCHEMA_VERSION });
+    return true;
 }
 
 // ── Data aggregation ─────────────────────────────────────────────────────
@@ -315,26 +557,68 @@ function buildDefaultSeededInput(): { history: TransparencyHistoryPoint[]; total
  * @returns Aggregated transparency metrics.
  */
 async function aggregateTransparencyData(options?: { forceRefresh?: boolean }): Promise<TransparencyData> {
-    if (!options?.forceRefresh && cache && Date.now() - cache.cachedAt < CACHE_TTL_MS) {
+    const network = resolveTransparencyNetwork();
+
+    // A snapshot read for another network is never served as this one's,
+    // even as a fallback (#1916).
+    if (cache && cache.context.network !== network) {
+        cache = null;
+    }
+    if (lastKnownGood && lastKnownGood.context.network !== network) {
+        lastKnownGood = null;
+    }
+
+    if (
+        !options?.forceRefresh &&
+        cache &&
+        Date.now() - cache.cachedAt < CACHE_TTL_MS &&
+        validateTransparencyData(cache)
+    ) {
         return cache;
     }
 
+    const next = aggregatorOverride ? await aggregatorOverride() : await buildTransparencySnapshot(network);
+
+    if (!validateTransparencyData(next)) {
+        throw new TransparencyValidationError(
+            "transparency snapshot failed validation",
+            "MALFORMED_EXTERNAL_DATA",
+        );
+    }
+
+    // A source that answers from an older ledger (for example an RPC node
+    // that is behind) never replaces a newer snapshot (#1916).
+    if (cache && next.context.ledger < cache.context.ledger) {
+        return cache;
+    }
+
+    // Only replace the cache after every boundary validation and checked
+    // computation has succeeded; a failure leaves the previous snapshot
+    // intact for safe retry.
+    cache = next;
+    lastKnownGood = next;
+    return next;
+}
+
+/**
+ * Build a fresh snapshot from the configured source. Kept separate from the
+ * cache/validation logic so a failed build can never partially write to
+ * module state.
+ */
+async function buildTransparencySnapshot(network: TransparencyNetwork): Promise<TransparencyData> {
     const rawSourceData = externalDataSource
         ? await externalDataSource()
         : buildDefaultSeededInput();
 
     const summary = buildTransparencySummary(rawSourceData);
+    const context = resolveSnapshotContext(rawSourceData, network);
 
-    // Only replace the cache after every boundary validation and checked
-    // computation has succeeded; a failure leaves the previous snapshot
-    // intact for safe retry.
-    cache = {
+    return {
         ...summary,
         history: summary.history.map((point) => ({ ...point })),
         cachedAt: Date.now(),
+        context,
     };
-
-    return cache;
 }
 
 // ── Routes ────────────────────────────────────────────────────────────────
@@ -345,22 +629,85 @@ async function aggregateTransparencyData(options?: { forceRefresh?: boolean }): 
  * Returns protocol revenue and token burn metrics.
  * Cached for 60 seconds.
  */
-const handleSummary = async (_req: Request, res: Response): Promise<void> => {
+const handleSummary = async (req: Request, res: Response): Promise<void> => {
+    let expectation: TransparencyContextExpectation;
     try {
-        const data = await aggregateTransparencyData();
-        const { cachedAt: _omit, ...payload } = cloneSummaryData(data);
-        res.json(payload);
+        expectation = readExpectation(req);
     } catch (err) {
-        console.error("Failed to aggregate transparency data", err);
-        // Fall back to the last good snapshot if one exists; do not expose
-        // a poisoned partial result. Callers can safely retry.
-        if (cache) {
-            const { cachedAt: _omit, ...payload } = cloneSummaryData(cache);
-            res.json(payload);
+        if (err instanceof TransparencyContextError) {
+            sendContextError(res, err);
             return;
         }
+        throw err;
+    }
+
+    const respond = (
+        data: TransparencyData,
+        status: TransparencyStatus,
+        diagnostics: TransparencyDiagnostic[],
+    ): void => {
+        const check = checkTransparencyContext(data.context, expectation);
+        setContextHeaders(res, data.context);
+        if (!check.ok) {
+            sendContextError(res, check.error, data.context);
+            return;
+        }
+        res.status(200).json(toPayload(data, status, diagnostics));
+    };
+
+    try {
+        let data = await aggregateTransparencyData();
+        // The caller has already shown a newer ledger than the cached
+        // snapshot: read the source once more before answering.
+        if (expectation.minLedger !== undefined && data.context.ledger < expectation.minLedger) {
+            data = await aggregateTransparencyData({ forceRefresh: true });
+        }
+        respond(data, "healthy", []);
+    } catch (err) {
+        // Log only redacted detail. Raw errors can carry RPC URLs, wallets, and
+        // stack traces, so they must not reach the response or unredacted logs.
+        const detail = redactDiagnosticText(
+            err instanceof Error ? err.message : "unknown aggregation failure",
+        );
+        console.error(`[transparency] aggregation stage failed: ${detail}`);
+
+        // Fall back to the last known-good snapshot for the same network if
+        // one exists, rather than an empty or partial result (#1916, #1917).
+        // Callers can safely retry.
+        let network: TransparencyNetwork | null = null;
+        try {
+            network = resolveTransparencyNetwork();
+        } catch {
+            network = null;
+        }
+        if (lastKnownGood && network && lastKnownGood.context.network === network) {
+            respond(lastKnownGood, "degraded", [
+                buildTransparencyDiagnostic("AGGREGATION_FAILED", {
+                    stage: "aggregation",
+                }),
+                buildTransparencyDiagnostic("STALE_LAST_KNOWN", {
+                    stage: "cache",
+                    affectedStages: ["aggregation", "cache"],
+                }),
+            ]);
+            return;
+        }
+        if (err instanceof TransparencyContextError) {
+            sendContextError(res, err);
+            return;
+        }
+
         const code = err instanceof TransparencyCalculationError ? err.code : "MALFORMED_EXTERNAL_DATA";
-        res.status(500).json({ error: "Unable to fetch transparency data.", code });
+        res.status(500).json({
+            error: "Unable to fetch transparency data.",
+            code,
+            status: "unavailable",
+            diagnostics: [
+                buildTransparencyDiagnostic("NO_DATA_AVAILABLE", {
+                    stage: "aggregation",
+                }),
+            ],
+        });
     }
 };
 
@@ -388,7 +735,31 @@ transparencyRouter.get(
       return;
     }
     const protocolId = typeof rawProtocolId === "string" ? rawProtocolId.trim() : undefined;
-    res.json({ incidents: failoverIncidentHistoryService.getHistory(protocolId) });
+    let expectation: TransparencyContextExpectation;
+    let network: TransparencyNetwork;
+    try {
+      expectation = readExpectation(req);
+      network = resolveTransparencyNetwork();
+    } catch (error) {
+      if (error instanceof TransparencyContextError) {
+        sendContextError(res, error);
+        return;
+      }
+      throw error;
+    }
+    const context = { network, version: TRANSPARENCY_SCHEMA_VERSION };
+    // Incident history is not tied to a ledger, so only network and version
+    // are checked here.
+    const check = checkTransparencyContext(
+      { ...context, ledger: 0 },
+      { network: expectation.network, version: expectation.version },
+    );
+    setContextHeaders(res, context);
+    if (!check.ok) {
+      sendContextError(res, check.error, context);
+      return;
+    }
+    res.json({ incidents: failoverIncidentHistoryService.getHistory(protocolId), context });
   },
 );
 
@@ -408,6 +779,7 @@ transparencyRouter.post(
       });
       return;
     }
+    if (!assertWriteNetwork(req, res)) return;
     const { protocolId, protocolName, reasons, startedAt } = req.body as {
       protocolId?: unknown;
       protocolName?: unknown;
@@ -460,6 +832,7 @@ transparencyRouter.post(
       });
       return;
     }
+    if (!assertWriteNetwork(req, res)) return;
     const { recoveredAt } = (req.body ?? {}) as { recoveredAt?: unknown };
     let incident: ReturnType<typeof failoverIncidentHistoryService.resolveIncident>;
     try {
@@ -481,6 +854,25 @@ transparencyRouter.post(
     res.json(incident);
   },
 );
+
+/** @internal Test hook: replace the aggregator used by the route. */
+export function __setTransparencyAggregatorForTesting(
+    aggregator: (() => Promise<TransparencyData>) | null,
+): void {
+    aggregatorOverride = aggregator;
+}
+
+/** @internal Test hook: force the next read to bypass the fresh cache. */
+export function __expireTransparencyCacheForTesting(): void {
+    if (cache) {
+        cache = { ...cache, cachedAt: 0 };
+    }
+}
+
+/** @internal Test hook: restore the module to its initial state. */
+export function __resetTransparencyStateForTesting(): void {
+    resetTransparencyCache();
+}
 
 export { aggregateTransparencyData };
 export default transparencyRouter;
