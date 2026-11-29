@@ -112,9 +112,10 @@ function validateVaultEndpointConfig(config: VaultEndpointConfig): EndpointValid
 }
 
 export class VaultClient {
-  public readonly generatedClient: GeneratedVaultClient;
+  public generatedClient: GeneratedVaultClient;
   public readonly contractId: string;
   public readonly networkPassphrase: string;
+  public rpcUrl: string;
   public readonly specHash: string;
   public readonly configFingerprint?: string;
   private readonly endpointState: EndpointConfigState<VaultEndpointConfig>;
@@ -200,6 +201,35 @@ export class VaultClient {
 
   public isEndpointConfigUpdateInFlight(): boolean {
     return this.endpointState.isUpdateInFlight();
+  /**
+   * Reconfigures the RPC endpoint URL safely.
+   * If validation fails, throws SdkEndpointError and preserves existing configuration.
+   */
+  public configureEndpoint(rpcUrl: string): void {
+    const rpcValidation = validateEndpointUrl(rpcUrl);
+    if (!rpcValidation.valid) {
+      const diagnostics = buildSdkFailureDiagnostics("VALIDATION_FAILED", {
+        stage: "endpoint-configuration",
+        summary: `RPC endpoint configuration invalid: ${rpcValidation.error}`,
+        remediation: "Provide a valid Soroban RPC endpoint URL; existing state was preserved.",
+        retryable: false,
+      });
+      throw new SdkEndpointError(
+        `Invalid RPC endpoint URL: ${rpcValidation.error}`,
+        diagnostics,
+        [rpcValidation.error ?? "Invalid rpcUrl"],
+        "simulate",
+        false
+      );
+    }
+    // Apply atomically: update the URL and rebuild the generated client together
+    // so a partial update can never leave the client bound to a stale endpoint.
+    this.rpcUrl = normalizeEndpointUrl(rpcUrl);
+    this.generatedClient = new GeneratedVaultClient({
+      contractId: this.contractId,
+      networkPassphrase: this.networkPassphrase,
+      rpcUrl: this.rpcUrl,
+    });
   }
 
   private initMethods() {

@@ -263,6 +263,11 @@ function createLinkedAbort(
  */
 export class ApiClient {
   private readonly endpointState: EndpointConfigState<ApiConfig>;
+  private config: ApiConfig;
+  private timeoutMs: number;
+  private maxRetries: number;
+  private retryDelayMs: number;
+  private retryableStatuses: Set<number>;
   private simulationConfigSnapshot: SimulationConfigSnapshot | null = null;
   private simulationConfigReader?: () => SimulationConfig;
 
@@ -316,6 +321,35 @@ export class ApiClient {
 
   public isEndpointConfigUpdateInFlight(): boolean {
     return this.endpointState.isUpdateInFlight();
+  /**
+   * Updates endpoint configuration dynamically.
+   * If validation fails, throws SdkEndpointError and leaves existing configuration
+   * and state unchanged.
+   */
+  public configureEndpoint(config: Partial<SdkEndpointConfig>): void {
+    const candidate = { ...this.config, ...config };
+    const validation = validateEndpointConfig(candidate);
+    if (!validation.valid) {
+      throw new SdkEndpointError(
+        `Invalid endpoint configuration update: ${validation.errors.join("; ")}`,
+        validation.diagnostics,
+        validation.errors,
+        "simulate",
+        false
+      );
+    }
+    // Apply atomically: derived retry/timeout state is updated together with
+    // the config object so a partial update can never leave stale values.
+    this.config = {
+      ...candidate,
+      baseUrl: normalizeEndpointUrl(candidate.baseUrl),
+    };
+    this.timeoutMs = this.config.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    this.maxRetries = this.config.maxRetries ?? DEFAULT_MAX_RETRIES;
+    this.retryDelayMs = this.config.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS;
+    this.retryableStatuses = new Set(
+      this.config.retryableStatuses ?? DEFAULT_RETRYABLE_STATUSES
+    );
   }
 
   public getConfig(): Readonly<ApiConfig> {
