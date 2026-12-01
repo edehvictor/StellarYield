@@ -14,10 +14,7 @@ import {
 import { apiUrl } from '../../lib/api';
 import { useBackendStatus } from '../../hooks/useBackendStatus';
 import { BackendUnavailable } from '../../components/BackendUnavailable';
-import {
-  selectStrategySafely,
-  StrategyComparisonConflictError,
-} from '../../features/strategies/strategyComparisonConcurrencyApi';
+
 
 import {
   bpsToPercent,
@@ -30,6 +27,9 @@ import {
   type StrategyComparisonExportFormat,
   type StrategyYield,
 } from './strategyComparisonExport';
+import { formatShortFingerprint } from '../../../../shared/types/strategyComparisonConfigFingerprint';
+import { runWithStrategyComparisonContext } from '../../features/strategies/strategyComparisonContext';
+import type { SimulationContext } from '@stellaryield/sdk';
 
 const STRATEGY_THEMES: Record<string, { bg: string; text: string; shadow: string }> = {
   Blend: { bg: 'from-violet-500/20 to-indigo-600/20', text: 'text-indigo-400', shadow: 'shadow-indigo-500/20' },
@@ -50,15 +50,29 @@ export default function StrategyComparison() {
   const [comparisonVersion, setComparisonVersion] = useState<number>(1);
   const [selectedStrategyId, setSelectedStrategyId] = useState<string | null>(null);
   const [conflictNotice, setConflictNotice] = useState<string | null>(null);
+  const [validationWarning, setValidationWarning] = useState<string | null>(null);
+  const [comparisonContext, setComparisonContext] = useState<SimulationContext | null>(null);
   const [isUpdatingSelection, setIsUpdatingSelection] = useState(false);
+  const [selectionNotice, setSelectionNotice] = useState<string | null>(null);
+  const pendingSelectionRef = useRef<{ strategyId: string; operationIdentity: string } | null>(null);
   const backendStatus = useBackendStatus();
 
   const fetchStrategies = async () => {
     try {
       setError(null);
-      setConflictNotice(null);
       setLoading(true);
       const res = await fetch(apiUrl('/api/yields'));
+      setConflictNotice(null);
+      setValidationWarning(null);
+      setLoading(true);
+
+      const { result: res, context } = await runWithStrategyComparisonContext(
+        () => fetch(apiUrl('/api/yields')),
+        {
+          onTransition: 'refresh',
+          stateSnapshot: { strategies: data, selectedStrategyId, comparisonVersion },
+        },
+      );
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const yields: unknown = await res.json();
       // A payload that is not a list is a failed fetch: keep the strategies
@@ -70,18 +84,8 @@ export default function StrategyComparison() {
       // Malformed entries are skipped; nothing is computed from them.
       const strategies = yields.filter(isComparableStrategy);
 
-      // Extract comparison version if returned by server headers (optional; guards missing headers in test mocks)
-      const versionHeader =
-        (res.headers?.get?.('X-Comparison-Version') ?? null) ||
-        (res.headers?.get?.('ETag') ?? null)?.replace(/^W\//, '').replace(/^"(.*)"$/, '$1');
-      if (versionHeader) {
-        const v = Number(versionHeader);
-        if (Number.isSafeInteger(v) && v > 0) {
-          setComparisonVersion(v);
-        }
-      }
-
       setData(strategies);
+      setComparisonContext(context);
     } catch (err: unknown) {
       setError(getErrorMessage(err));
     } finally {
@@ -90,20 +94,49 @@ export default function StrategyComparison() {
   };
 
   const handleSelectStrategy = async (strategyName: string) => {
+    const stratId = strategyName.toLowerCase();
+    const wallet = "G_CURRENT_USER";
+    // One identity per intended selection (#1923). Retrying the same
+    // selection after a lost response reuses it, so the server replays the
+    // kept write instead of allocating twice.
+    const pending = pendingSelectionRef.current;
+    const operationIdentity =
+      pending && pending.strategyId === stratId
+        ? pending.operationIdentity
+        : newComparisonOperationIdentity();
+    pendingSelectionRef.current = { strategyId: stratId, operationIdentity };
+
     try {
       setConflictNotice(null);
+      setSelectionNotice(null);
       setIsUpdatingSelection(true);
-      const stratId = strategyName.toLowerCase();
-      const wallet = "G_CURRENT_USER";
 
+      if (!comparisonContext) {
+        throw new Error('Refresh the strategy comparison before selecting a strategy.');
+      }
+
+      const { result: res, observedContext } = await runWithStrategyComparisonContext(
+        () => selectStrategySafely(wallet, stratId, 1000, {
+          expectedVersion: comparisonVersion,
+        }),
+        {
+          expected: comparisonContext,
+          onTransition: 'reject',
+          stateSnapshot: { selectedStrategyId, comparisonVersion },
+        },
+      );
       const res = await selectStrategySafely(wallet, stratId, 1000, {
         expectedVersion: comparisonVersion,
+        operationIdentity,
       });
 
+      pendingSelectionRef.current = null;
       setSelectedStrategyId(stratId);
       setComparisonVersion(res.version);
+      setComparisonContext(observedContext);
     } catch (err: unknown) {
       if (err instanceof StrategyComparisonConflictError) {
+        pendingSelectionRef.current = null;
         setConflictNotice(
           `Concurrent state change detected. Another session updated strategy workspace to v${err.currentVersion}. Synchronized safely without state corruption.`,
         );
@@ -111,8 +144,16 @@ export default function StrategyComparison() {
         if (err.currentState?.selectedStrategyId) {
           setSelectedStrategyId(err.currentState.selectedStrategyId);
         }
+      } else if (err instanceof StrategyComparisonOutcomeUnknownError) {
+        // Keep the pending identity: selecting the same strategy again is a
+        // safe retry, and the current selection stays as it was.
+        setSelectionNotice(
+          `Could not confirm the ${strategyName} selection. Your current selection and allocations are unchanged on this screen; select ${strategyName} again to retry safely.`,
+        );
       } else {
-        setError(getErrorMessage(err));
+        setValidationWarning(`${getErrorMessage(err)} Refresh the comparison before trying again.`);
+        pendingSelectionRef.current = null;
+        setSelectionNotice(getErrorMessage(err));
       }
     } finally {
       setIsUpdatingSelection(false);
@@ -143,7 +184,7 @@ export default function StrategyComparison() {
     );
   }
 
-  if (error && !data.length) {
+  if (error) {
     return (
       <div className="space-y-8 animate-in fade-in slide-in-from-bottom-4 duration-700">
         <header className="mb-6">
@@ -186,17 +227,9 @@ export default function StrategyComparison() {
               Strategy Comparison Workspace
             </h2>
           </div>
-          <div className="flex items-center gap-3 ml-[52px]">
-            <p className="text-gray-400">
-              Side-by-side analysis of risk, liquidity, and rebalancing approaches.
-            </p>
-            <span
-              data-testid="comparison-version-badge"
-              className="text-xs px-2.5 py-0.5 rounded-full bg-indigo-500/15 border border-indigo-500/30 text-indigo-300 font-mono inline-flex items-center gap-1"
-            >
-              <Layers size={11} /> Workspace v{comparisonVersion}
-            </span>
-          </div>
+          <p className="text-gray-400 ml-[52px]">
+            Side-by-side analysis of risk, liquidity, and rebalancing approaches.
+          </p>
         </div>
         <div className="flex flex-wrap gap-2">
           <button
@@ -238,6 +271,25 @@ export default function StrategyComparison() {
         </div>
       </header>
 
+      {selectionNotice && (
+        <div
+          role="alert"
+          data-testid="selection-retry-notice"
+          className="p-4 rounded-xl bg-amber-500/10 border border-amber-500/30 flex items-center justify-between text-amber-200 text-sm"
+        >
+          <div className="flex items-center gap-2">
+            <AlertTriangle size={18} className="text-amber-400 flex-shrink-0" />
+            <span>{selectionNotice}</span>
+          </div>
+          <button
+            onClick={() => setSelectionNotice(null)}
+            className="text-xs text-gray-400 hover:text-white ml-4"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
       {conflictNotice && (
         <div
           role="status"
@@ -254,6 +306,12 @@ export default function StrategyComparison() {
           >
             Dismiss
           </button>
+        </div>
+      )}
+
+      {validationWarning && (
+        <div role="alert" data-testid="strategy-context-warning" className="p-4 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-200 text-sm">
+          {validationWarning}
         </div>
       )}
 
@@ -390,20 +448,8 @@ export default function StrategyComparison() {
                   </div>
 
                   {/* Actions */}
-                  <button
-                    type="button"
-                    onClick={() => handleSelectStrategy(strategy.protocolName)}
-                    disabled={isUpdatingSelection}
-                    aria-pressed={selectedStrategyId === strategy.protocolName.toLowerCase()}
-                    className={`w-full py-3 rounded-xl transition-all font-bold tracking-wide mt-2 ${
-                      selectedStrategyId === strategy.protocolName.toLowerCase()
-                        ? 'bg-emerald-600 hover:bg-emerald-500 text-white shadow-lg shadow-emerald-600/30'
-                        : 'btn-primary hover:scale-[1.02]'
-                    }`}
-                  >
-                    {selectedStrategyId === strategy.protocolName.toLowerCase()
-                      ? '✓ Strategy Selected'
-                      : 'Select Strategy'}
+                  <button className="w-full btn-primary py-3 rounded-xl hover:scale-[1.02] transition-transform font-bold tracking-wide mt-2">
+                    Select Strategy
                   </button>
                 </div>
               </div>

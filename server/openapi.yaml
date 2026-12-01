@@ -50,15 +50,14 @@ tags:
       | Error code | HTTP status | Description |
       |---|---|---|
       | `MISSING_FIELDS` | 400 | Required request fields are missing. |
-      | `INVALID_AMOUNT` | 400 | `amountInStroops` is not a plain non-negative integer string, is zero, or exceeds the maximum (2^127 - 1). |
-      | `INVALID_SLIPPAGE` | 400 | `slippageTolerance` is present but not a finite number. |
+      | `INVALID_AMOUNT` | 400 | `amountInStroops` is not a valid integer string. |
       | `STALE_QUOTE` | 400 / 422 | The provided quote is past its `expiresAt` (TTL configured via `ZAP_QUOTE_TTL_MS`, default 60s) and must be refreshed. Responses carry `recoverable: true`. |
       | `UNSUPPORTED_ASSET` | 400 / 422 | One or more assets in the quote path are no longer in the supported asset set. |
       | `SLIPPAGE_EXCEEDED` | 400 / 422 | The applied slippage exceeds the maximum allowed threshold (15%). |
       | `ROUTE_MISMATCH` | 400 | The route hash in the quote does not match the current computed path. |
-      | `CONFIG_DRIFT` | 400 | The immutable asset-configuration snapshot fingerprint (`assetConfigVersion`) is missing or no longer matches the current snapshot. Rejected without mutating state; refresh/re-quote and retry. Responses carry `recoverable: true`. |
-      | `ASSUMPTION_DRIFT` | 400 | The cryptographic assumption fingerprint no longer matches the quoted review snapshot/assumptions. Rejected without mutating state; refresh/re-quote and retry. Responses carry `recoverable: true`. |
-      | `INVALID_FINGERPRINT` | 400 | The assumption fingerprint is missing or malformed, so the review snapshot cannot be trusted. Rejected without mutating state; refresh/re-quote and retry. Responses carry `recoverable: true`. |
+      | `CONFIG_DRIFT` | 400 | The asset configuration version has changed since the quote was issued. |
+      | `ASSUMPTION_DRIFT` | 400 | The cryptographic fingerprint no longer matches the quote assumptions — assumptions were modified after quoting. Re-quote to proceed. Responses carry `recoverable: true`. |
+      | `INVALID_FINGERPRINT` | 400 | The assumption fingerprint is missing or malformed. |
       | `QUOTE_FAILED` | 500 | Quote generation failed due to an internal error. |
       | `VERIFY_FAILED` | 500 | Quote verification failed due to an internal error. |
       | `CONFIG_UNAVAILABLE` | 503 | The supported assets configuration could not be loaded. |
@@ -553,9 +552,23 @@ paths:
                 items:
                   $ref: '#/components/schemas/YieldData'
         '400':
-          description: An assumption is outside 0-10000 bps (`INVALID_ASSUMPTION`); `details.fields` names each one. No yield data is read.
+          description: >-
+            A fee assumption parameter was present but invalid. Carries a
+            `YieldDiagnostic` with stage `input_validation` (see
+            docs/yield-diagnostics.md).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/YieldErrorResponse'
         '500':
-          description: Failed to fetch yield data (`YIELD_FETCH_FAILED`, `recoverable` true). Safe to retry.
+          description: >-
+            Failed to fetch yield data. `diagnostic.stage` names the failed
+            processing stage, or `unknown` when it cannot be determined (see
+            docs/yield-diagnostics.md).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/YieldErrorResponse'
 
   /api/yields/history:
     get:
@@ -572,207 +585,6 @@ paths:
                 type: array
                 items:
                   $ref: '#/components/schemas/HistoricalApyPoint'
-
-  /api/strategies/comparison/state/{walletAddress}:
-    get:
-      summary: Get strategy comparison workspace state
-      description: Returns the current strategy comparison workspace state and its version for optimistic concurrency control.
-      tags:
-        - Strategies
-      parameters:
-        - name: walletAddress
-          in: path
-          required: true
-          schema:
-            type: string
-          description: Stellar wallet address
-      responses:
-        '200':
-          description: Strategy comparison workspace state retrieved successfully
-          headers:
-            ETag:
-              description: Current workspace version quoted, e.g. "3"
-              schema:
-                type: string
-            X-Comparison-Version:
-              description: Current workspace version as an integer
-              schema:
-                type: integer
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  state:
-                    $ref: '#/components/schemas/StrategyComparisonState'
-                  version:
-                    type: integer
-
-  /api/strategies/comparison/state:
-    put:
-      summary: Update strategy comparison workspace state
-      description: >-
-        Updates comparison workspace state with optimistic concurrency control and idempotency deduplication.
-        Send expectedVersion via If-Match header or JSON body. If another write committed first, returns 409 conflict.
-      tags:
-        - Strategies
-      parameters:
-        - name: If-Match
-          in: header
-          required: false
-          description: Expected workspace version, e.g. "3". "0" means create only.
-          schema:
-            type: string
-        - name: X-Operation-Identity
-          in: header
-          required: false
-          schema:
-            type: string
-        - name: Idempotency-Key
-          in: header
-          required: false
-          schema:
-            type: string
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required:
-                - walletAddress
-              properties:
-                walletAddress:
-                  type: string
-                selectedStrategyId:
-                  type: string
-                  nullable: true
-                pinnedStrategyIds:
-                  type: array
-                  items:
-                    type: string
-                customAssumptions:
-                  $ref: '#/components/schemas/StrategyComparisonAssumptions'
-                allocatedBalances:
-                  type: object
-                  additionalProperties:
-                    type: number
-                expectedVersion:
-                  type: integer
-                  minimum: 0
-                operationIdentity:
-                  type: string
-      responses:
-        '200':
-          description: Strategy comparison workspace updated or replayed
-          headers:
-            ETag:
-              schema:
-                type: string
-            X-Comparison-Version:
-              schema:
-                type: integer
-            X-Idempotent-Replayed:
-              schema:
-                type: string
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  state:
-                    $ref: '#/components/schemas/StrategyComparisonState'
-                  version:
-                    type: integer
-                  isReplay:
-                    type: boolean
-        '400':
-          description: Invalid strategy comparison state (e.g. fee > 10000 bps or negative balance)
-        '409':
-          description: Concurrent write conflict (STRATEGY_COMPARISON_VERSION_CONFLICT)
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/StrategyComparisonVersionConflict'
-
-  /api/strategies/comparison/select:
-    post:
-      summary: Select strategy and allocate balance
-      description: >-
-        Atomically selects a strategy and allocates balance under optimistic concurrency control.
-      tags:
-        - Strategies
-      parameters:
-        - name: If-Match
-          in: header
-          required: false
-          schema:
-            type: string
-        - name: X-Operation-Identity
-          in: header
-          required: false
-          schema:
-            type: string
-        - name: Idempotency-Key
-          in: header
-          required: false
-          schema:
-            type: string
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required:
-                - walletAddress
-                - strategyId
-                - allocationUsd
-              properties:
-                walletAddress:
-                  type: string
-                strategyId:
-                  type: string
-                allocationUsd:
-                  type: number
-                  minimum: 0
-                expectedVersion:
-                  type: integer
-                  minimum: 0
-                operationIdentity:
-                  type: string
-      responses:
-        '200':
-          description: Strategy selected and balance allocated
-          headers:
-            ETag:
-              schema:
-                type: string
-            X-Comparison-Version:
-              schema:
-                type: integer
-            X-Idempotent-Replayed:
-              schema:
-                type: string
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  state:
-                    $ref: '#/components/schemas/StrategyComparisonState'
-                  version:
-                    type: integer
-                  isReplay:
-                    type: boolean
-        '400':
-          description: Invalid request parameters
-        '409':
-          description: Concurrent write conflict (STRATEGY_COMPARISON_VERSION_CONFLICT)
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/StrategyComparisonVersionConflict'
 
   /api/users/{walletAddress}/pnl:
     get:
@@ -797,12 +609,8 @@ paths:
                 $ref: '#/components/schemas/PnLData'
         '404':
           description: User not found
-        '422':
-          description: Persisted transaction or price history is incomplete or invalid; correct the source records and retry
-        '503':
-          description: Current share-price data is unavailable; retry after a new snapshot is recorded
         '500':
-          description: Valuation failed; the persisted transaction history and balances remain unchanged and the request can be retried
+          description: Failed to fetch PnL data
 
   /api/users/{walletAddress}/export/csv:
     get:
@@ -2566,7 +2374,10 @@ paths:
               schema:
                 $ref: '#/components/schemas/Alert'
         '400':
-          description: Invalid alert parameters
+          description: >-
+            Invalid alert parameters (boundary violation, malformed preferences,
+            negative values). Malformed initial preferences return
+            `INVALID_ALERT_PREFERENCES` and do not create an alert.
         '409':
           description: >-
             `OPERATION_IDENTITY_CONFLICT` (identity reused with different parameters) or
@@ -2957,11 +2768,30 @@ paths:
   /api/auth/challenge:
     post:
       summary: Request authentication challenge
+      description: Generates a challenge for wallet signing
+      summary: Verify authentication challenge
       description: >-
-        Generates a wallet authentication challenge bound to the current immutable
-        wallet auth configuration snapshot fingerprint.
+        Verifies a signed wallet authentication challenge. Challenges bound to a
+        stale or missing wallet auth configuration snapshot are rejected so the
+        client can refresh and retry safely without consuming replay state.
+        An optional operation identity (`operationId` body field or
+        `Idempotency-Key` header) makes the request safely retryable: a retry of
+        a completed verification with the same identity and identical payload
+        returns the recorded outcome with `replayed: true` instead of being
+        rejected as a challenge replay. Completed operations are retained for
+        the 5 minute challenge TTL. Failed verifications are never recorded.
       tags:
         - Auth
+      parameters:
+        - in: header
+          name: Idempotency-Key
+          required: false
+          description: >-
+            Operation identity for safe retries. Must match `operationId` when
+            both are sent.
+          schema:
+            type: string
+            pattern: '^[A-Za-z0-9._:-]{8,128}$'
       requestBody:
         required: true
         content:
@@ -2974,11 +2804,14 @@ paths:
                   description: User's Stellar wallet address
                 sessionKeyAddress:
                   type: string
-                  description: Ephemeral session signer public key
-                providerId:
+                challenge:
                   type: string
-                loginHint:
+                signature:
                   type: string
+                operationId:
+                  type: string
+                  pattern: '^[A-Za-z0-9._:-]{8,128}$'
+                  description: Operation identity for safe retries.
       responses:
         '200':
           description: Challenge generated successfully
@@ -2989,70 +2822,32 @@ paths:
                 properties:
                   challenge:
                     type: string
-                  expiresAt:
-                    type: string
-                    format: date-time
-                  authConfigFingerprint:
-                    type: string
-                    description: Immutable wallet auth configuration snapshot fingerprint
                   walletAddressType:
                     type: string
                     enum: [account, contract]
+                  authConfigFingerprint:
+                    type: string
                   acceptedSignerTypes:
                     type: array
                     items:
                       type: string
-        '400':
-          description: Invalid auth challenge request
-
-  /api/auth/verify:
-    post:
-      summary: Verify authentication challenge
-      description: >-
-        Verifies a signed wallet authentication challenge. Challenges bound to a
-        stale or missing wallet auth configuration snapshot are rejected so the
-        client can refresh and retry safely without consuming replay state.
-      tags:
-        - Auth
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [walletAddress, sessionKeyAddress, challenge, signature]
-              properties:
-                walletAddress:
-                  type: string
-                sessionKeyAddress:
-                  type: string
-                challenge:
-                  type: string
-                signature:
-                  type: string
-      responses:
-        '200':
-          description: Verification completed
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  verified:
+                  operationId:
+                    type: string
+                    description: Echo of the operation identity, when one was sent.
+                  replayed:
                     type: boolean
-                  walletAddressType:
-                    type: string
-                    enum: [account, contract]
-                  authConfigFingerprint:
-                    type: string
-                  acceptedSignerTypes:
-                    type: array
-                    items:
-                      type: string
+                    description: >-
+                      True when the response is the recorded outcome of an
+                      earlier completed request with the same operation identity.
         '400':
-          description: Invalid, expired, replayed, or malformed verification request
+          description: >-
+            Invalid, expired, replayed, or malformed verification request, or a
+            malformed / mismatched operation identity (`INVALID_WALLET_OPERATION_ID`)
         '409':
-          description: Stale wallet auth configuration snapshot; refresh challenge and retry
+          description: >-
+            Stale wallet auth configuration snapshot (refresh challenge and retry),
+            or `WALLET_OPERATION_CONFLICT` when the operation identity was already
+            used for a different verification payload
           content:
             application/json:
               schema:
@@ -5391,6 +5186,67 @@ components:
         type: string
         pattern: '^[A-Za-z0-9._:-]{1,255}$'
   schemas:
+    YieldDiagnostic:
+      type: object
+      description: Privacy-safe failure diagnostic for the yield data flow (#1877).
+      required: [code, stage, stageKnown, summary, remediation, retryable]
+      properties:
+        code:
+          type: string
+          enum:
+            - YIELD_INPUT_INVALID
+            - YIELD_SOURCE_UNAVAILABLE
+            - YIELD_RELIABILITY_UNAVAILABLE
+            - YIELD_ENRICHMENT_FAILED
+            - YIELD_SERIALIZATION_FAILED
+            - YIELD_NETWORK_UNREACHABLE
+            - YIELD_RESPONSE_MALFORMED
+            - YIELD_STAGE_UNKNOWN
+        stage:
+          type: string
+          enum:
+            - input_validation
+            - source_retrieval
+            - reliability_scoring
+            - yield_enrichment
+            - response_serialization
+            - network
+            - response_parsing
+            - unknown
+        stageKnown:
+          type: boolean
+        summary:
+          type: string
+        remediation:
+          type: string
+          nullable: true
+          description: Null when there is not enough evidence to suggest a fix.
+        retryable:
+          type: boolean
+        requestId:
+          type: string
+          pattern: '^[A-Za-z0-9._:-]{1,64}$'
+    YieldErrorResponse:
+      type: object
+      required: [error, message, diagnostic]
+      properties:
+        error:
+          type: string
+          example: YIELD_FETCH_FAILED
+        message:
+          type: string
+        requestId:
+          type: string
+        recoverable:
+          type: boolean
+        details:
+          type: object
+          properties:
+            invalidParameters:
+              type: array
+              items: { type: string }
+        diagnostic:
+          $ref: '#/components/schemas/YieldDiagnostic'
     ExposureHeatmapAxisEntry:
       type: object
       properties:
@@ -6091,10 +5947,7 @@ Incident:
           example: "CDVAULTXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX"
         amountInStroops:
           type: string
-          description: |
-            Amount of input token to swap, in stroops (smallest unit), as a plain integer string.
-            Valid range is 1 to 2^127 - 1 (Soroban i128 maximum). Zero, negative, decimal,
-            exponent, signed or whitespace-padded values are rejected with `INVALID_AMOUNT`.
+          description: Amount of input token to swap, in stroops (smallest unit, integer string)
           example: "10000000"
         inputDecimals:
           type: integer
@@ -6115,11 +5968,7 @@ Incident:
           minimum: 0.001
           maximum: 0.15
           default: 0.005
-          description: |
-            User-defined slippage tolerance as a decimal fraction (e.g. 0.01 = 1%). Clamped to [0.001, 0.15];
-            non-finite values are rejected with `INVALID_SLIPPAGE`. The slippage actually applied is rounded to
-            the nearest 1e-6 and `minAmountOutStroops` is `floor(expectedAmountOut * (1 - slippage))`
-            (integer math, rounded down so the guaranteed minimum is never overstated).
+          description: User-defined slippage tolerance as a decimal fraction (e.g. 0.01 = 1%). Clamped to [0.001, 0.15].
           example: 0.01
       example:
         inputTokenContract: "CDXLMXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX"
@@ -6267,57 +6116,13 @@ Incident:
           type: boolean
           description: >
             When true, the client can recover by requesting a fresh quote or
-            retrying (e.g. STALE_QUOTE, CONFIG_DRIFT, ASSUMPTION_DRIFT,
-            INVALID_FINGERPRINT, ROUTE_MISMATCH, UNSUPPORTED_ASSET, transient
-            QUOTE_FAILED). Absent or false for validation failures that require
-            changing inputs.
-        diagnostics:
-          type: array
-          description: >
-            Privacy-safe stage diagnostics for transaction review failures
-            (#1893). The first entry names the failed stage and the remediation
-            path; a trailing `STATE_PRESERVED` entry confirms balances and
-            quotes were not modified. Text comes from fixed templates and never
-            contains raw error output, addresses, URLs or stack traces. See
-            docs/transaction-review-diagnostics.md.
-          items:
-            type: object
-            required: [code, stage, severity, summary, remediation, retryable, privacySafe]
-            properties:
-              code:
-                type: string
-                enum: [CONTEXT_INSUFFICIENT, VALIDATION_FAILED, STAGE_UNAVAILABLE, QUOTE_REFRESH_REQUIRED, STATE_PRESERVED, RETRY_UNSAFE]
-              stage:
-                type: string
-                enum: [request-validation, quote, quote-verification, wallet-signing, submission, confirmation, state-persistence, unknown]
-              severity:
-                type: string
-                enum: [info, warning, critical]
-              summary:
-                type: string
-              remediation:
-                type: string
-              retryable:
-                type: boolean
-              privacySafe:
-                type: boolean
-                enum: [true]
-              affectedStages:
-                type: array
-                items:
-                  type: string
+            retrying (e.g. STALE_QUOTE, CONFIG_DRIFT, ROUTE_MISMATCH,
+            UNSUPPORTED_ASSET, transient QUOTE_FAILED). Absent or false for
+            validation failures that require changing inputs.
       example:
         error: "STALE_QUOTE"
         message: "Quote has expired"
         recoverable: true
-        diagnostics:
-          - code: "QUOTE_REFRESH_REQUIRED"
-            stage: "quote-verification"
-            severity: "warning"
-            summary: "The quote no longer matches current conditions and was not accepted."
-            remediation: "Request a fresh quote and review it again; the old quote cannot be reused."
-            retryable: true
-            privacySafe: true
 
     ZapSupportedAssetsResponse:
       type: object
@@ -6729,6 +6534,12 @@ Incident:
 
      AlertPreferences:
       type: object
+      description: >-
+        Boundary-validated alert preferences. Writes validate cooldownMinutes
+        (integer 0-1440), severityThreshold (0-1000, half-up rounded to 2
+        decimals), and quietHoursStart/quietHoursEnd (integers 0-23); on
+        invalid input the request fails with HTTP 400 and existing state is
+        preserved.
       properties:
         channel:
           type: string
@@ -6913,76 +6724,3 @@ Incident:
           cpuUsagePct: 12.5
           memoryUsageMb: 512
         exportUrl: "/api/audit-monitoring/export"
-
-    StrategyComparisonAssumptions:
-      type: object
-      properties:
-        protocolFeeBps:
-          type: number
-          minimum: 0
-          maximum: 10000
-        vaultFeeBps:
-          type: number
-          minimum: 0
-          maximum: 10000
-        rebalanceCostBps:
-          type: number
-          minimum: 0
-          maximum: 10000
-        slippageBps:
-          type: number
-          minimum: 0
-          maximum: 10000
-
-    StrategyComparisonState:
-      type: object
-      required:
-        - walletAddress
-        - pinnedStrategyIds
-        - customAssumptions
-        - allocatedBalances
-        - updatedAt
-        - version
-      properties:
-        walletAddress:
-          type: string
-        selectedStrategyId:
-          type: string
-          nullable: true
-        pinnedStrategyIds:
-          type: array
-          items:
-            type: string
-        customAssumptions:
-          $ref: '#/components/schemas/StrategyComparisonAssumptions'
-        allocatedBalances:
-          type: object
-          additionalProperties:
-            type: number
-        updatedAt:
-          type: string
-          format: date-time
-        version:
-          type: integer
-          minimum: 0
-
-    StrategyComparisonVersionConflict:
-      type: object
-      required:
-        - code
-        - error
-        - expectedVersion
-        - currentVersion
-        - state
-      properties:
-        code:
-          type: string
-          example: STRATEGY_COMPARISON_VERSION_CONFLICT
-        error:
-          type: string
-        expectedVersion:
-          type: integer
-        currentVersion:
-          type: integer
-        state:
-          $ref: '#/components/schemas/StrategyComparisonState'
