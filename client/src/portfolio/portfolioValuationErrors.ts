@@ -6,6 +6,8 @@
  * exceptions, and supports state-preserving recovery flows.
  */
 
+import { isValuationConfigError } from "../../../shared/types/portfolioValuationConfig";
+
 export type PortfolioValuationErrorCode =
   | "VALUATION_REFRESH_FAILED"
   | "PRICE_FEED_UNAVAILABLE"
@@ -13,7 +15,10 @@ export type PortfolioValuationErrorCode =
   | "RATE_LIMITED"
   | "DUPLICATE_VALUATION_SUBMISSION"
   | "VALUATION_IN_PROGRESS"
-  | "VALUATION_IDENTITY_CONFLICT";
+  | "VALUATION_IDENTITY_CONFLICT"
+  | "VALUATION_CONTEXT_MISMATCH"
+  /** Configuration changed while a refresh was in flight; result discarded (#1862). */
+  | "VALUATION_CONFIG_STALE";
 
 export interface PortfolioValuationFailure {
   /** Stable machine-readable code. */
@@ -55,6 +60,10 @@ const KNOWN_ERROR_MESSAGES: Record<PortfolioValuationErrorCode, string> = {
     "A valuation is already in progress. Please wait before retrying.",
   VALUATION_IDENTITY_CONFLICT:
     "Operation identity conflict: the submitted parameters do not match the original submission.",
+  VALUATION_CONTEXT_MISMATCH:
+    "The portfolio network or ledger changed. Refresh the portfolio before retrying.",
+  VALUATION_CONFIG_STALE:
+    "Valuation settings changed during the refresh. Showing your last confirmed positions — retry to revalue with the current settings.",
 };
 
 /**
@@ -73,6 +82,19 @@ export function describeValuationFailure(error: unknown): PortfolioValuationFail
     };
   }
 
+  if (isValuationConfigError(error)) {
+    const stale = error.code === "VALUATION_CONFIG_STALE";
+    const code: PortfolioValuationErrorCode = stale
+      ? "VALUATION_CONFIG_STALE"
+      : "VALUATION_REFRESH_FAILED";
+    return {
+      code,
+      message: KNOWN_ERROR_MESSAGES[code],
+      retryable: stale,
+      timestamp,
+    };
+  }
+
   const rawMessage = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
 
   let code: PortfolioValuationErrorCode = "VALUATION_REFRESH_FAILED";
@@ -86,6 +108,8 @@ export function describeValuationFailure(error: unknown): PortfolioValuationFail
     code = "VALUATION_IN_PROGRESS";
   } else if (rawMessage.includes("identity conflict") || rawMessage.includes("do not match")) {
     code = "VALUATION_IDENTITY_CONFLICT";
+  } else if (rawMessage.includes("valuation context") || rawMessage.includes("ledger changed")) {
+    code = "VALUATION_CONTEXT_MISMATCH";
   } else if (rawMessage.includes("network") || rawMessage.includes("fetch failed") || rawMessage.includes("failed to fetch")) {
     code = "NETWORK_ERROR";
   } else if (rawMessage.includes("oracle") || rawMessage.includes("price") || rawMessage.includes("quote")) {
