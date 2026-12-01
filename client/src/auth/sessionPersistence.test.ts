@@ -127,20 +127,20 @@ describe("clearStoredSession", () => {
     localStorage.clear();
   });
 
-  it("removes the session from localStorage", () => {
+  it("removes the session from localStorage", async () => {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(makeSession()));
-    clearStoredSession();
+    await clearStoredSession();
     expect(localStorage.getItem(STORAGE_KEY)).toBeNull();
   });
 
-  it("is a no-op when no session is stored", () => {
-    expect(() => clearStoredSession()).not.toThrow();
+  it("is a no-op when no session is stored", async () => {
+    await expect(clearStoredSession()).resolves.toBe(true);
     expect(localStorage.getItem(STORAGE_KEY)).toBeNull();
   });
 
-  it("causes loadStoredSession to return null after clearing", () => {
+  it("causes loadStoredSession to return null after clearing", async () => {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(makeSession()));
-    clearStoredSession();
+    await clearStoredSession();
     expect(loadStoredSession()).toBeNull();
   });
 });
@@ -259,6 +259,60 @@ describe("isSessionStale", () => {
   it("returns true when lastActivityAt is missing", () => {
     const session = makeSession({ lastActivityAt: undefined });
     expect(isSessionStale(session)).toBe(true);
+  });
+});
+
+describe("session age boundary values (#1882)", () => {
+  const NOW = new Date("2026-01-01T00:00:00.000Z").getTime();
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("keeps a session valid at exactly SESSION_TTL_MS and expires 1ms later", () => {
+    const at = (age: number) =>
+      makeSession({ connectedAt: new Date(NOW - age).toISOString() });
+    expect(isSessionExpired(at(0))).toBe(false);
+    expect(isSessionExpired(at(SESSION_TTL_MS - 1))).toBe(false);
+    expect(isSessionExpired(at(SESSION_TTL_MS))).toBe(false);
+    expect(isSessionExpired(at(SESSION_TTL_MS + 1))).toBe(true);
+  });
+
+  it("treats exactly STALE_THRESHOLD_MS idle as fresh and 1ms later as stale", () => {
+    const at = (idle: number) =>
+      makeSession({ lastActivityAt: new Date(NOW - idle).toISOString() });
+    expect(isSessionStale(at(0))).toBe(false);
+    expect(isSessionStale(at(STALE_THRESHOLD_MS))).toBe(false);
+    expect(isSessionStale(at(STALE_THRESHOLD_MS + 1))).toBe(true);
+  });
+
+  it("clamps future timestamps (clock skew) to zero age", () => {
+    const future = new Date(NOW + 10 * SESSION_TTL_MS).toISOString();
+    expect(isSessionExpired(makeSession({ connectedAt: future }))).toBe(false);
+    expect(isSessionStale(makeSession({ lastActivityAt: future }))).toBe(false);
+  });
+
+  it("fails closed on unparseable timestamps without mutating the session", () => {
+    const session = makeSession({
+      connectedAt: "not-a-date",
+      lastActivityAt: "not-a-date",
+    });
+    const snapshot = JSON.stringify(session);
+    expect(isSessionExpired(session)).toBe(true);
+    expect(isSessionStale(session)).toBe(true);
+    expect(JSON.stringify(session)).toBe(snapshot);
+  });
+
+  it("is idempotent so retrying the check yields the same answer", () => {
+    const session = makeSession({
+      connectedAt: new Date(NOW - SESSION_TTL_MS).toISOString(),
+    });
+    expect(isSessionExpired(session)).toBe(isSessionExpired(session));
   });
 });
 

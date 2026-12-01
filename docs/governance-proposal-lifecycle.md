@@ -18,6 +18,46 @@ When the signer list or threshold is changed and saved, the Governance dashboard
 
 This history is local to the browser and is not a chain-verified or tamper-proof audit trail. It does not include configuration changes made in another browser or directly on-chain. Keep an exported copy when a durable record is required.
 
+### Configuration Snapshots and Stale Work
+
+Governance work must run under the same configuration it was prepared with. The
+configuration snapshot is the immutable tuple of signers, threshold, and
+contract ID. Its SHA-256 fingerprint (domain-separated as
+`stellaryield_governance_config_v1`) is computed by
+`shared/types/governanceConfigSnapshot.ts` and is canonical:
+
+- signer order, duplicate signers, and surrounding whitespace do not change the
+  fingerprint;
+- changing the signer set, threshold, or contract ID always changes it;
+- pending transactions, signatures, proposal status, balances, timestamps, and
+  counters are deliberately excluded.
+
+When a proposal is built, the current fingerprint is stored on the proposal as
+`configFingerprint`. If the governance configuration later changes, the
+proposal becomes **stale**:
+
+- signing and execution are disabled before a wallet prompt or transaction
+  submission;
+- the proposal, its existing signatures, its threshold, and its status are
+  preserved;
+- review the new configuration, then use **Refresh Configuration** to re-bind
+  the existing proposal to the new fingerprint and retry safely.
+
+Proposals created before this feature have no fingerprint and are treated as
+stale until refreshed. A configuration save that fails validation (for example,
+a threshold larger than the signer set or duplicate signers) is rejected before
+storage is touched, so the previous configuration and audit history remain
+unchanged.
+
+The backend uses the same fingerprint for `/api/governance/forecast` and
+`/api/governance/quorum-progress`. Send `configSnapshot` and
+`expectedConfigFingerprint` together (forecast), or `expectedConfigFingerprint`
+with the signer payload (quorum). A mismatch returns HTTP `409` with
+`error: "STALE_GOVERNANCE_CONFIG"`, the expected/provided fingerprints, and
+`recoverable: true`; no forecast or quorum result is produced. Calling
+`POST /api/governance/config-snapshot` returns the canonical snapshot and
+fingerprint to refresh with, after which the same request can be retried.
+
 ---
 
 ## Lifecycle Stages
@@ -166,6 +206,59 @@ The `succeeded`, `failed` and `rolled-back` actions on an attempt now update tha
 attempt in place. Before, an attempt that had no `txHash` yet was not found by hash,
 so these actions added a second record with the same attempt number.
 
+### Concurrent changes
+
+Two tabs, two signers, or a slow retry can act on the same record at once. The
+execution-attempt endpoints serialize each read-check-write into one step and add
+optimistic concurrency, so the last writer can no longer overwrite a newer state
+silently (#1895).
+
+**Versions.** Every execution attempt has an integer `version`. It is `1` when
+created and goes up by one with each committed change. Replays and no-ops do not
+change it. Reads and writes return it in the body and as `ETag: "<version>"`.
+
+**Conditional writes.** Send the version you read as `If-Match: "<version>"`
+(`W/"3"` and a bare number are also accepted) or as `expectedVersion` in the JSON
+body. It applies to `POST /api/governance/execution-attempts` and to the
+`/succeeded`, `/failed` and `/rolled-back` actions. `0` means "create only".
+Without it the write is unconditional, as before.
+
+| Situation | Response | Stored state |
+|---|---|---|
+| Version matches | success, new version in `ETag` | written |
+| Another writer committed first | `409 EXECUTION_ATTEMPT_VERSION_CONFLICT`; `details` has `expectedVersion`, `currentVersion` and the current `attempt` | unchanged |
+| A version is expected but the attempt does not exist | `409` with `currentVersion: 0` and `attempt: null` | nothing created |
+| Malformed version | `400 INVALID_EXPECTED_VERSION` | unchanged |
+| Retry of a finished action (same `operationId`, or `/succeeded` again) | `200`, `Idempotent-Replayed: true` | unchanged, even with an old version |
+
+A conflict does not consume the `operationId`. Reload the attempt, decide again,
+and retry with the new version.
+
+**Final states.** `succeeded` and `rolled_back` attempts are final. A report that
+would move one is never applied:
+
+| Report | On a `succeeded` attempt | On a `rolled_back` attempt |
+|---|---|---|
+| `/failed` | `409 EXECUTION_STATE_CONFLICT` | `409 EXECUTION_STATE_CONFLICT` |
+| `/rolled-back` | `409 EXECUTION_STATE_CONFLICT` | `200`, `Idempotent-Replayed: true` |
+| `/succeeded` | `200`, `Idempotent-Replayed: true` | `200`, `Idempotent-Replayed: true`, unchanged |
+| `POST` with another status (by `txHash` or `operationId`) | `200`, `Idempotent-Replayed: true` | `200`, `Idempotent-Replayed: true` |
+
+A `failed` attempt can still be confirmed (`/succeeded`) or discarded
+(`/rolled-back`), for example when a transaction that looked lost lands later.
+Before this change a late `/failed` report could overwrite a `succeeded` attempt.
+The 409 body carries the stored attempt so the UI can show the real outcome.
+
+**Attempt numbers.** A client-supplied `attemptNumber` is used only if no attempt
+of that proposal has it. Otherwise the next free number is assigned, so two tabs
+that both start "attempt 2" get different numbers.
+
+**Vote status in the client.** `GovernanceVoteStatus` runs one status request at a
+time, drops a reply that is no longer for the shown receipt, and ignores a reply
+older than what it already shows (a `recorded` vote is never moved back to
+`pending` by a lagging response). A failed refresh keeps the last known status and
+shows a notice instead of replacing it with an error.
+
 ## Using the Forecast Tool Before Proposing
 
 Before creating a proposal, signers can use the **Impact Forecast** panel (`client/src/pages/governance/GovernanceForecast.tsx`) to preview the expected effect on yield, exposure, and fee revenue. This is especially useful for `fee_change`, `allocation_limit`, and `strategy_param` actions. The forecast calls the backend at `/api/governance/forecast` and displays warnings when the projected impact exceeds safe thresholds.
@@ -181,9 +274,12 @@ Running a forecast is optional but strongly encouraged for parameter changes tha
 | `client/src/pages/governance/GovernanceDashboard.tsx` | Main governance page; lists proposals by stage |
 | `client/src/pages/governance/TransactionBuilder.tsx` | Creates new proposals (signers only) |
 | `client/src/pages/governance/PendingTransactionCard.tsx` | Displays a proposal with sign/execute actions |
-| `client/src/pages/governance/useGovernanceStore.ts` | State management; auto-promotes pending → ready |
+| `client/src/pages/governance/useGovernanceStore.ts` | State management; auto-promotes pending → ready, rejects stale config |
+| `shared/types/governanceConfigSnapshot.ts` | Canonical configuration snapshot and SHA-256 fingerprint |
 | `client/src/pages/governance/GovernanceForecast.tsx` | Impact preview before proposing |
 | `client/src/pages/governance/governanceDiagnostics.ts` | Maps UI failures to privacy-safe stage diagnostics |
 | `client/src/pages/governance/GovernanceDiagnosticsList.tsx` | Renders stage, code, and remediation inline |
 | `client/src/pages/governance/types.ts` | TypeScript interfaces for proposals and config |
 | `client/src/pages/governance/governanceActions.ts` | Definitions of all supported admin actions |
+| `client/src/features/governance/GovernanceVoteStatus.tsx` | Vote receipt status with stale-reply protection |
+| `server/src/services/governanceExecutionAttemptService.ts` | Execution attempts: versions, final states, attempt numbers |

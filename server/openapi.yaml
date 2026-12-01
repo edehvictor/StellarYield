@@ -16,7 +16,15 @@ tags:
   - name: Health
     description: System health monitoring
   - name: Yields
-    description: Yield data and APY information
+    description: |
+      Yield data and APY information.
+
+      **Concurrency guarantee:** `GET /api/yields` coalesces concurrent requests
+      that arrive while the cache is cold into a single upstream network fetch.
+      All callers receive the same result; no duplicate protocol snapshots are
+      built. The `X-Config-Version` header carries the asset-configuration
+      fingerprint so clients can detect when a held quote was priced against a
+      now-stale configuration.
   - name: Portfolio
     description: User portfolio and PnL tracking
   - name: Leaderboard
@@ -48,6 +56,8 @@ tags:
       | `SLIPPAGE_EXCEEDED` | 400 / 422 | The applied slippage exceeds the maximum allowed threshold (15%). |
       | `ROUTE_MISMATCH` | 400 | The route hash in the quote does not match the current computed path. |
       | `CONFIG_DRIFT` | 400 | The asset configuration version has changed since the quote was issued. |
+      | `ASSUMPTION_DRIFT` | 400 | The cryptographic fingerprint no longer matches the quote assumptions — assumptions were modified after quoting. Re-quote to proceed. Responses carry `recoverable: true`. |
+      | `INVALID_FINGERPRINT` | 400 | The assumption fingerprint is missing or malformed. |
       | `QUOTE_FAILED` | 500 | Quote generation failed due to an internal error. |
       | `VERIFY_FAILED` | 500 | Quote verification failed due to an internal error. |
       | `CONFIG_UNAVAILABLE` | 503 | The supported assets configuration could not be loaded. |
@@ -468,7 +478,19 @@ paths:
   /api/yields:
     get:
       summary: Get current yield data
-      description: Returns current yield information for all available vaults with APY, TVL, and risk ratings
+      description: |
+        Returns current yield information for all available vaults with APY,
+        TVL, and risk ratings.
+
+        Each entry carries `isStale` (boolean) and `warnings` (string[]) so
+        the client can display freshness badges without additional calls.
+
+        The `X-Config-Version` response header is a 64-character SHA-256 hex
+        digest of the current asset configuration snapshot. Clients that hold
+        a quote issued against an earlier snapshot must compare this value with
+        the `assetConfigVersion` in the quote; a mismatch means the
+        configuration has changed and the quote must be refreshed before
+        submission.
       tags:
         - Yields
       parameters:
@@ -507,6 +529,22 @@ paths:
       responses:
         '200':
           description: Successful response with yields data
+          headers:
+            X-Cache-Status:
+              schema:
+                type: string
+                enum: [HIT, MISS]
+              description: Whether the response was served from cache.
+            X-Config-Version:
+              schema:
+                type: string
+                pattern: '^[a-f0-9]{64}$'
+              description: |
+                Immutable SHA-256 fingerprint of the current asset configuration
+                snapshot. Clients use this to detect when a held quote was
+                computed against a now-stale configuration; re-quote before
+                signing when this value differs from the quote's
+                `assetConfigVersion`.
           content:
             application/json:
               schema:
@@ -514,9 +552,23 @@ paths:
                 items:
                   $ref: '#/components/schemas/YieldData'
         '400':
-          description: An assumption is outside 0-10000 bps (`INVALID_ASSUMPTION`); `details.fields` names each one. No yield data is read.
+          description: >-
+            A fee assumption parameter was present but invalid. Carries a
+            `YieldDiagnostic` with stage `input_validation` (see
+            docs/yield-diagnostics.md).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/YieldErrorResponse'
         '500':
-          description: Failed to fetch yield data (`YIELD_FETCH_FAILED`, `recoverable` true). Safe to retry.
+          description: >-
+            Failed to fetch yield data. `diagnostic.stage` names the failed
+            processing stage, or `unknown` when it cannot be determined (see
+            docs/yield-diagnostics.md).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/YieldErrorResponse'
 
   /api/yields/history:
     get:
@@ -2322,7 +2374,10 @@ paths:
               schema:
                 $ref: '#/components/schemas/Alert'
         '400':
-          description: Invalid alert parameters
+          description: >-
+            Invalid alert parameters (boundary violation, malformed preferences,
+            negative values). Malformed initial preferences return
+            `INVALID_ALERT_PREFERENCES` and do not create an alert.
         '409':
           description: >-
             `OPERATION_IDENTITY_CONFLICT` (identity reused with different parameters) or
@@ -2714,8 +2769,29 @@ paths:
     post:
       summary: Request authentication challenge
       description: Generates a challenge for wallet signing
+      summary: Verify authentication challenge
+      description: >-
+        Verifies a signed wallet authentication challenge. Challenges bound to a
+        stale or missing wallet auth configuration snapshot are rejected so the
+        client can refresh and retry safely without consuming replay state.
+        An optional operation identity (`operationId` body field or
+        `Idempotency-Key` header) makes the request safely retryable: a retry of
+        a completed verification with the same identity and identical payload
+        returns the recorded outcome with `replayed: true` instead of being
+        rejected as a challenge replay. Completed operations are retained for
+        the 5 minute challenge TTL. Failed verifications are never recorded.
       tags:
         - Auth
+      parameters:
+        - in: header
+          name: Idempotency-Key
+          required: false
+          description: >-
+            Operation identity for safe retries. Must match `operationId` when
+            both are sent.
+          schema:
+            type: string
+            pattern: '^[A-Za-z0-9._:-]{8,128}$'
       requestBody:
         required: true
         content:
@@ -2726,6 +2802,16 @@ paths:
                 walletAddress:
                   type: string
                   description: User's Stellar wallet address
+                sessionKeyAddress:
+                  type: string
+                challenge:
+                  type: string
+                signature:
+                  type: string
+                operationId:
+                  type: string
+                  pattern: '^[A-Za-z0-9._:-]{8,128}$'
+                  description: Operation identity for safe retries.
       responses:
         '200':
           description: Challenge generated successfully
@@ -2739,6 +2825,43 @@ paths:
                   walletAddressType:
                     type: string
                     enum: [account, contract]
+                  authConfigFingerprint:
+                    type: string
+                  acceptedSignerTypes:
+                    type: array
+                    items:
+                      type: string
+                  operationId:
+                    type: string
+                    description: Echo of the operation identity, when one was sent.
+                  replayed:
+                    type: boolean
+                    description: >-
+                      True when the response is the recorded outcome of an
+                      earlier completed request with the same operation identity.
+        '400':
+          description: >-
+            Invalid, expired, replayed, or malformed verification request, or a
+            malformed / mismatched operation identity (`INVALID_WALLET_OPERATION_ID`)
+        '409':
+          description: >-
+            Stale wallet auth configuration snapshot (refresh challenge and retry),
+            or `WALLET_OPERATION_CONFLICT` when the operation identity was already
+            used for a different verification payload
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    type: string
+                  code:
+                    type: string
+                    enum: [STALE_WALLET_AUTH_CONFIG]
+                  currentAuthConfigFingerprint:
+                    type: string
+                  requestId:
+                    type: string
 
     /metrics:
       get:
@@ -5063,6 +5186,67 @@ components:
         type: string
         pattern: '^[A-Za-z0-9._:-]{1,255}$'
   schemas:
+    YieldDiagnostic:
+      type: object
+      description: Privacy-safe failure diagnostic for the yield data flow (#1877).
+      required: [code, stage, stageKnown, summary, remediation, retryable]
+      properties:
+        code:
+          type: string
+          enum:
+            - YIELD_INPUT_INVALID
+            - YIELD_SOURCE_UNAVAILABLE
+            - YIELD_RELIABILITY_UNAVAILABLE
+            - YIELD_ENRICHMENT_FAILED
+            - YIELD_SERIALIZATION_FAILED
+            - YIELD_NETWORK_UNREACHABLE
+            - YIELD_RESPONSE_MALFORMED
+            - YIELD_STAGE_UNKNOWN
+        stage:
+          type: string
+          enum:
+            - input_validation
+            - source_retrieval
+            - reliability_scoring
+            - yield_enrichment
+            - response_serialization
+            - network
+            - response_parsing
+            - unknown
+        stageKnown:
+          type: boolean
+        summary:
+          type: string
+        remediation:
+          type: string
+          nullable: true
+          description: Null when there is not enough evidence to suggest a fix.
+        retryable:
+          type: boolean
+        requestId:
+          type: string
+          pattern: '^[A-Za-z0-9._:-]{1,64}$'
+    YieldErrorResponse:
+      type: object
+      required: [error, message, diagnostic]
+      properties:
+        error:
+          type: string
+          example: YIELD_FETCH_FAILED
+        message:
+          type: string
+        requestId:
+          type: string
+        recoverable:
+          type: boolean
+        details:
+          type: object
+          properties:
+            invalidParameters:
+              type: array
+              items: { type: string }
+        diagnostic:
+          $ref: '#/components/schemas/YieldDiagnostic'
     ExposureHeatmapAxisEntry:
       type: object
       properties:
@@ -5396,7 +5580,18 @@ components:
         description: Last observed transaction phase.
       attemptNumber:
         type: integer
-        description: 1-based attempt number for this proposal.
+        description: 1-based attempt number for this proposal. Unique per proposal.
+      version:
+        type: integer
+        minimum: 1
+        description: >-
+          Starts at 1 and increases by one with each committed change (#1895).
+          Also returned as the `ETag` header. Send it back as `If-Match` (or
+          `expectedVersion` in the body) to make a write conditional; a stale
+          version is answered with 409 EXECUTION_ATTEMPT_VERSION_CONFLICT and
+          nothing is written. `succeeded` and `rolled_back` attempts are final:
+          a report that would change one is 409 EXECUTION_STATE_CONFLICT or an
+          unchanged replay (`Idempotent-Replayed: true`).
       error:
         type: string
         description: Human-readable failure reason when status is failed.
@@ -6339,6 +6534,12 @@ Incident:
 
      AlertPreferences:
       type: object
+      description: >-
+        Boundary-validated alert preferences. Writes validate cooldownMinutes
+        (integer 0-1440), severityThreshold (0-1000, half-up rounded to 2
+        decimals), and quietHoursStart/quietHoursEnd (integers 0-23); on
+        invalid input the request fails with HTTP 400 and existing state is
+        preserved.
       properties:
         channel:
           type: string
