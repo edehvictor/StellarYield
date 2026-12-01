@@ -258,10 +258,10 @@ function createLinkedAbort(
  */
 export class ApiClient {
   private config: ApiConfig;
-  private readonly timeoutMs: number;
-  private readonly maxRetries: number;
-  private readonly retryDelayMs: number;
-  private readonly retryableStatuses: Set<number>;
+  private timeoutMs: number;
+  private maxRetries: number;
+  private retryDelayMs: number;
+  private retryableStatuses: Set<number>;
   private simulationConfigSnapshot: SimulationConfigSnapshot | null = null;
   private simulationConfigReader?: () => SimulationConfig;
 
@@ -303,10 +303,18 @@ export class ApiClient {
         false
       );
     }
+    // Apply atomically: derived retry/timeout state is updated together with
+    // the config object so a partial update can never leave stale values.
     this.config = {
       ...candidate,
       baseUrl: normalizeEndpointUrl(candidate.baseUrl),
     };
+    this.timeoutMs = this.config.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    this.maxRetries = this.config.maxRetries ?? DEFAULT_MAX_RETRIES;
+    this.retryDelayMs = this.config.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS;
+    this.retryableStatuses = new Set(
+      this.config.retryableStatuses ?? DEFAULT_RETRYABLE_STATUSES
+    );
   }
 
   public getConfig(): Readonly<ApiConfig> {
@@ -382,6 +390,10 @@ export class ApiClient {
     const mayRetry =
       isIdempotentMethod(method) || requestOptions?.retrySafe === true;
     const externalSignal = requestOptions?.signal;
+    const headers = new Headers(options?.headers);
+    if (requestOptions?.operationId) {
+      headers.set("Idempotency-Key", requestOptions.operationId);
+    }
 
     this.throwIfCancelled(path, externalSignal);
 
@@ -395,6 +407,7 @@ export class ApiClient {
       try {
         const response = await fetch(`${this.config.baseUrl}${path}`, {
           ...options,
+          headers,
           signal: linked.signal,
         });
 
@@ -609,7 +622,11 @@ export class ApiClient {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ fromAsset, toAsset, amount }),
       },
-      { retrySafe: requestOptions?.retrySafe ?? true, signal: requestOptions?.signal }
+      {
+        retrySafe: requestOptions?.retrySafe ?? true,
+        operationId: requestOptions?.operationId,
+        signal: requestOptions?.signal,
+      }
     );
   }
 
@@ -668,7 +685,11 @@ export class ApiClient {
             token: params.token,
           }),
         },
-        { retrySafe: requestOptions?.retrySafe ?? true, signal: requestOptions?.signal }
+        {
+          retrySafe: requestOptions?.retrySafe ?? true,
+          operationId: requestOptions?.operationId,
+          signal: requestOptions?.signal,
+        }
       );
 
       // Verify the configuration hasn't drifted while the request was in flight
@@ -729,6 +750,7 @@ export class ApiClient {
     const cursorParam = options?.cursorParam ?? "cursor";
     const requestOptions: ApiRequestOptions = {
       retrySafe: options?.retrySafe,
+      operationId: options?.operationId,
       signal: options?.signal,
     };
 
