@@ -87,16 +87,19 @@ pub trait OracleInterface {
     fn get_price(env: Env, asset: Address) -> Option<(i128, u64)>;
 }
 
-/// Immutable snapshot of the admin-controlled configuration that shapes
-/// settlement.
+/// Immutable deployment and configuration context that settlement depends on.
 ///
-/// Only configuration is included: option records, balances and oracle quotes
-/// change continuously and must not invalidate a caller's snapshot. Two
-/// deployments with identical configuration produce identical snapshots, and
-/// any admin change produces a different one.
+/// Option records, balances and oracle quotes change continuously and do not
+/// invalidate a caller's snapshot. The network, contract, layout version, and
+/// admin configuration are included so a captured fingerprint cannot be reused
+/// across deployments or context migrations.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ConfigSnapshot {
+    /// SHA-256 of the network passphrase this options state is bound to.
+    pub network_id: BytesN<32>,
+    /// Address of this options deployment.
+    pub contract: Address,
     pub admin: Address,
     pub oracle: Address,
     /// Oracle freshness guard in seconds, or `None` when the guard is off.
@@ -149,6 +152,50 @@ pub struct SettlementState {
     pub remaining_amount: i128,
 }
 
+/// Stage of the settlement pipeline where a failure was diagnosed. The stage
+/// identifies *where* in the settlement flow an error occurred so callers and
+/// off-chain monitors can determine the correct remediation without inspecting
+/// private data (addresses, amounts, or asset identifiers).
+#[contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum SettlementStage {
+    /// Configuration fingerprint or oracle guard check.
+    ConfigValidation = 1,
+    /// Cancelled / exercised / expired or authorization check.
+    StatusCheck = 2,
+    /// Settlement sequence or reentrancy guard.
+    ConcurrencyCheck = 3,
+    /// Opening / expiration time-window check.
+    TimeWindowCheck = 4,
+    /// Amount, collateral, or arithmetic validation.
+    AmountValidation = 5,
+    /// State commit before the token transfer.
+    StateCommit = 6,
+    /// Token transfer leg.
+    Transfer = 7,
+    /// Post-transfer finalization.
+    Finalize = 8,
+}
+
+/// Privacy-safe diagnostic for a settlement failure (#1751).
+///
+/// Contains no addresses, amounts, or asset identifiers — only the option id,
+/// the stage that most likely failed, the error code, and a generic
+/// remediation hint the caller can follow to retry safely. Callers obtain this
+/// from [`OptionsContract::get_settlement_diagnostic`] after a settlement call
+/// returns an error.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SettlementDiagnostic {
+    pub option_id: u32,
+    pub stage: SettlementStage,
+    /// Numeric [`OptionsError`] code (the `u32` discriminant).
+    pub error_code: u32,
+    /// Generic, privacy-safe remediation guidance.
+    pub remediation: String,
+}
+
 #[contract]
 pub struct OptionsContract;
 
@@ -160,11 +207,13 @@ impl OptionsContract {
         }
         write_admin(&env, &admin);
         write_oracle(&env, &oracle);
+        write_network_id(&env, &env.ledger().network_id());
+        write_storage_version(&env, CURRENT_STORAGE_VERSION);
         Ok(())
     }
 
-    /// Marks the current storage layout version. Existing option records stay
-    /// under the same persistent keys and remain readable without rewriting.
+    /// Binds a legacy deployment to the live network and marks its storage
+    /// context version. Existing option records remain under the same keys.
     pub fn migrate(env: Env) -> Result<(), OptionsError> {
         if !has_admin(&env) {
             return Err(OptionsError::NotInitialized);
@@ -172,8 +221,25 @@ impl OptionsContract {
         let admin = read_admin(&env);
         admin.require_auth();
 
-        if read_storage_version(&env) < CURRENT_STORAGE_VERSION {
+        let live_network = env.ledger().network_id();
+        let network_is_unbound = read_network_id(&env).is_none();
+        if let Some(bound_network) = read_network_id(&env) {
+            if bound_network != live_network {
+                return Err(OptionsError::WrongNetwork);
+            }
+        }
+        let version = read_storage_version(&env);
+        if version > CURRENT_STORAGE_VERSION {
+            return Err(OptionsError::WrongVersion);
+        }
+
+        if network_is_unbound {
+            write_network_id(&env, &live_network);
+        }
+        if version < CURRENT_STORAGE_VERSION {
             write_storage_version(&env, CURRENT_STORAGE_VERSION);
+        }
+        if network_is_unbound || version < CURRENT_STORAGE_VERSION {
             publish_config_update(&env, &admin);
         }
         Ok(())
@@ -186,6 +252,7 @@ impl OptionsContract {
         if !has_admin(&env) {
             return Err(OptionsError::NotInitialized);
         }
+        require_live_context(&env)?;
         read_admin(&env).require_auth();
         if max_age == 0 {
             return Err(OptionsError::InvalidMaxAge);
@@ -201,6 +268,7 @@ impl OptionsContract {
         if !has_admin(&env) {
             return Err(OptionsError::NotInitialized);
         }
+        require_live_context(&env)?;
         let admin = read_admin(&env);
         admin.require_auth();
         clear_oracle_max_age(&env);
@@ -218,6 +286,7 @@ impl OptionsContract {
         if !has_admin(&env) {
             return Err(OptionsError::NotInitialized);
         }
+        require_live_context(&env)?;
         Ok(config_snapshot(&env))
     }
 
@@ -232,6 +301,7 @@ impl OptionsContract {
         if !has_admin(&env) {
             return Err(OptionsError::NotInitialized);
         }
+        require_live_context(&env)?;
         Ok(config_fingerprint(&env))
     }
 
@@ -250,13 +320,18 @@ impl OptionsContract {
         if !has_admin(&env) {
             return Err(OptionsError::NotInitialized);
         }
+        require_live_context(&env)?;
         if collateral_amount <= 0 {
             return Err(OptionsError::ZeroAmount);
+        }
+        if strike_price <= 0 {
+            return Err(OptionsError::InvalidStrike);
         }
         // opening_time must be strictly before expiration_time
         if opening_time >= expiration_time {
             return Err(OptionsError::InvalidExerciseWindow);
         }
+        let option_id = next_option_id(read_option_counter(&env))?;
 
         let collateral_asset = match option_type {
             OptionType::Call => underlying_asset.clone(),
@@ -290,9 +365,6 @@ impl OptionsContract {
             .ok_or(OptionsError::MathOverflow)?;
         write_reserved_collateral(&env, &minter, &collateral_asset, new_reserved);
 
-        let mut counter = read_option_counter(&env);
-        counter += 1;
-
         let option_data = OptionData {
             minter: minter.clone(),
             option_type,
@@ -306,13 +378,15 @@ impl OptionsContract {
             expired: false,
         };
 
+        write_option(&env, option_id, &option_data);
+        write_option_counter(&env, option_id);
         write_option(&env, counter, &option_data);
         write_option_counter(&env, counter);
         write_settlement_sequence(&env, counter, 1);
 
-        emit_created(&env, counter, &option_data);
+        emit_created(&env, option_id, &option_data);
 
-        Ok(counter)
+        Ok(option_id)
     }
 
     /// Exercises the whole option.
@@ -351,7 +425,9 @@ impl OptionsContract {
         expected_config_fingerprint: BytesN<32>,
     ) -> Result<(), OptionsError> {
         exerciser.require_auth();
+        require_config(&env, &expected_config_fingerprint)?;
         let option = read_option(&env, option_id);
+        Self::settle(&env, exerciser, option_id, option, None)
         Self::settle(
             &env,
             exerciser,
@@ -401,7 +477,9 @@ impl OptionsContract {
         expected_config_fingerprint: BytesN<32>,
     ) -> Result<(), OptionsError> {
         exerciser.require_auth();
+        require_config(&env, &expected_config_fingerprint)?;
         let option = read_option(&env, option_id);
+        Self::settle(&env, exerciser, option_id, option, Some(amount))
         Self::settle(
             &env,
             exerciser,
@@ -425,10 +503,22 @@ impl OptionsContract {
         expected_config_fingerprint: BytesN<32>,
     ) -> Result<(), OptionsError> {
         exerciser.require_auth();
+        require_config(&env, &expected_config_fingerprint)?;
         let option = read_option(&env, option_id);
         if read_exercised_amount(&env, option_id) != expected_exercised {
             return Err(OptionsError::SettlementStateChanged);
         }
+        Self::settle(&env, exerciser, option_id, option, Some(amount))
+    }
+
+    /// Settlement progress of an option, without mutating any state. Use it to
+    /// decide whether to resume, retry, or stop after a failed settlement.
+    pub fn get_settlement_state(
+        env: Env,
+        option_id: u32,
+        expected_config_fingerprint: BytesN<32>,
+    ) -> Result<SettlementState, OptionsError> {
+        require_config(&env, &expected_config_fingerprint)?;
         Self::settle(
             &env,
             exerciser,
@@ -472,6 +562,7 @@ impl OptionsContract {
         expected_sequence: u64,
     ) -> Result<(), OptionsError> {
         minter.require_auth();
+        require_live_context(&env)?;
         let option = read_option(&env, option_id);
 
         if option.minter != minter {
@@ -496,7 +587,7 @@ impl OptionsContract {
             OptionType::Put => option.quote_asset.clone(),
         };
         let exercised_amount = read_exercised_amount(&env, option_id);
-        let remaining = option.collateral_amount - exercised_amount;
+        let remaining = remaining_collateral(option.collateral_amount, exercised_amount)?;
 
         // Commit state before the token leg; a failed transfer reverts all of it.
         release_reserved(&env, &minter, &collateral_asset, remaining);
@@ -515,6 +606,7 @@ impl OptionsContract {
 
     /// Compatibility wrapper. New callers should use `expire_with_sequence`.
     pub fn expire(env: Env, option_id: u32) -> Result<(), OptionsError> {
+        require_live_context(&env)?;
         let expected_sequence = read_settlement_sequence(&env, option_id);
         Self::expire_with_sequence(env, option_id, expected_sequence)
     }
@@ -547,7 +639,7 @@ impl OptionsContract {
 
         // Only what partial exercises have not already paid out is still held.
         let exercised_amount = read_exercised_amount(&env, option_id);
-        let remaining = option.collateral_amount - exercised_amount;
+        let remaining = remaining_collateral(option.collateral_amount, exercised_amount)?;
 
         // Commit state before the token leg; a failed transfer reverts all of it.
         release_reserved(&env, &option.minter, &collateral_asset, remaining);
@@ -576,6 +668,7 @@ impl OptionsContract {
         if !has_admin(&env) {
             return Err(OptionsError::NotInitialized);
         }
+        require_live_context(&env)?;
         if amount <= 0 {
             return Err(OptionsError::ZeroAmount);
         }
@@ -600,6 +693,7 @@ impl OptionsContract {
         amount: i128,
     ) -> Result<(), OptionsError> {
         owner.require_auth();
+        require_live_context(&env)?;
         if !has_admin(&env) {
             return Err(OptionsError::NotInitialized);
         }
@@ -637,10 +731,8 @@ impl OptionsContract {
     pub fn get_option_collateral_health(env: Env, option_id: u32) -> CollateralHealth {
         let option = read_option(&env, option_id);
         let exercised = read_exercised_amount(&env, option_id);
-        let mut remaining_obligation = option.collateral_amount - exercised;
-        if remaining_obligation < 0 {
-            remaining_obligation = 0;
-        }
+        let remaining_obligation =
+            remaining_collateral(option.collateral_amount, exercised).unwrap_or(0);
 
         // Once exercised or expired, the position is closed and no collateral
         // remains reserved behind it.
@@ -756,7 +848,7 @@ impl OptionsContract {
         }
 
         let already_exercised = read_exercised_amount(env, option_id);
-        let remaining = option.collateral_amount - already_exercised;
+        let remaining = remaining_collateral(option.collateral_amount, already_exercised)?;
         let to_exercise = match amount {
             None => remaining,
             Some(a) => a,
@@ -767,12 +859,22 @@ impl OptionsContract {
         if to_exercise > remaining {
             return Err(OptionsError::ExceedsCollateral);
         }
+        let new_exercised = cumulative_exercised(already_exercised, to_exercise)?;
 
         let collateral_asset = match option.option_type {
             OptionType::Call => option.underlying_asset.clone(),
             OptionType::Put => option.quote_asset.clone(),
         };
 
+        // Pay out the exercised collateral to the exerciser and release its reserve.
+        token::Client::new(env, &collateral_asset).transfer(
+            &env.current_contract_address(),
+            &exerciser,
+            &to_exercise,
+        );
+        release_reserved(env, &option.minter, &collateral_asset, to_exercise);
+
+        write_exercised_amount(env, option_id, new_exercised);
         // Validate arithmetic before touching any state or moving funds.
         let new_exercised = already_exercised
             .checked_add(to_exercise)
@@ -822,10 +924,38 @@ impl OptionsContract {
     }
 }
 
+fn remaining_collateral(
+    collateral_amount: i128,
+    exercised_amount: i128,
+) -> Result<i128, OptionsError> {
+    if exercised_amount < 0 {
+        return Err(OptionsError::MathOverflow);
+    }
+    let remaining = collateral_amount
+        .checked_sub(exercised_amount)
+        .ok_or(OptionsError::MathOverflow)?;
+    if remaining < 0 {
+        return Err(OptionsError::MathOverflow);
+    }
+    Ok(remaining)
+}
+
+fn cumulative_exercised(exercised_amount: i128, amount: i128) -> Result<i128, OptionsError> {
+    exercised_amount
+        .checked_add(amount)
+        .ok_or(OptionsError::MathOverflow)
+}
+
+fn next_option_id(counter: u32) -> Result<u32, OptionsError> {
+    counter.checked_add(1).ok_or(OptionsError::MathOverflow)
+}
+
 /// Read the configuration settlement depends on, applying the same defaults
 /// the execution paths use.
 fn config_snapshot(env: &Env) -> ConfigSnapshot {
     ConfigSnapshot {
+        network_id: bound_network(env),
+        contract: env.current_contract_address(),
         admin: read_admin(env),
         oracle: read_oracle(env),
         oracle_max_age: read_oracle_max_age(env),
@@ -842,10 +972,29 @@ fn config_fingerprint(env: &Env) -> BytesN<32> {
 
 /// Reject settlement whose caller observed a different configuration.
 fn require_config(env: &Env, expected: &BytesN<32>) -> Result<(), OptionsError> {
+    require_live_context(env)?;
     if config_fingerprint(env) != *expected {
         return Err(OptionsError::StaleConfig);
     }
     Ok(())
+}
+
+/// Reject state access when the live network or storage layout is incompatible.
+fn require_live_context(env: &Env) -> Result<(), OptionsError> {
+    let network_id = read_network_id(env).ok_or(OptionsError::WrongVersion)?;
+    if network_id != env.ledger().network_id() {
+        return Err(OptionsError::WrongNetwork);
+    }
+    if read_storage_version(env) != CURRENT_STORAGE_VERSION {
+        return Err(OptionsError::WrongVersion);
+    }
+    Ok(())
+}
+
+/// The stored network id. Callers validate that the binding exists before
+/// constructing a snapshot; migration writes it for legacy deployments.
+fn bound_network(env: &Env) -> BytesN<32> {
+    read_network_id(env).unwrap()
 }
 
 /// Announce the new configuration fingerprint after an admin change.
@@ -870,4 +1019,126 @@ fn require_fresh_observation(env: &Env, asset: &Address, max_age: u64) -> Result
         return Err(OptionsError::StaleOracleObservation);
     }
     Ok(())
+}
+
+/// Maps a settlement [`OptionsError`] to the [`SettlementStage`] where it most
+/// likely occurred. The mapping is deterministic and based solely on the error
+/// code — it does not read private data.
+fn diagnose_stage(error: OptionsError) -> SettlementStage {
+    match error {
+        // Configuration and oracle-guard checks happen before any position
+        // validation or collateral movement.
+        OptionsError::StaleConfig
+        | OptionsError::NotInitialized
+        | OptionsError::AlreadyInitialized
+        | OptionsError::InvalidMaxAge
+        | OptionsError::OracleObservationMissing
+        | OptionsError::StaleOracleObservation
+        | OptionsError::InvalidPrice => SettlementStage::ConfigValidation,
+
+        // Status and authorization checks (cancelled / exercised / expired /
+        // unauthorized) happen after config validation but before the
+        // concurrency lock.
+        OptionsError::Unauthorized
+        | OptionsError::InvalidOption
+        | OptionsError::AlreadyExercised
+        | OptionsError::AlreadyExpired
+        | OptionsError::AlreadyCancelled => SettlementStage::StatusCheck,
+
+        // Concurrency checks (sequence mismatch, reentrancy guard,
+        // settlement-state-changed) happen inside begin_settlement / checked.
+        OptionsError::ConcurrentModification
+        | OptionsError::ReentrantSettlement
+        | OptionsError::SettlementStateChanged => SettlementStage::ConcurrencyCheck,
+
+        // Time-window checks happen after the concurrency lock is acquired.
+        OptionsError::TooEarly
+        | OptionsError::ExerciseWindowClosed
+        | OptionsError::NotExpired
+        | OptionsError::CancellationWindowClosed => SettlementStage::TimeWindowCheck,
+
+        // Amount, collateral, and arithmetic validation happens after the
+        // time-window check but before any state is committed.
+        OptionsError::ZeroAmount
+        | OptionsError::ExceedsCollateral
+        | OptionsError::InsufficientFreeCollateral
+        | OptionsError::MathOverflow
+        | OptionsError::InvalidExerciseWindow => SettlementStage::AmountValidation,
+    }
+}
+
+/// Returns a short, privacy-safe remediation string for a settlement error.
+/// The string contains no addresses, amounts, or asset identifiers — only a
+/// generic action the caller can take to fix the issue and retry safely.
+fn remediation_text(env: &Env, error: OptionsError) -> String {
+    match error {
+        OptionsError::AlreadyInitialized => String::from_str(env, "Contract already initialized"),
+        OptionsError::NotInitialized => {
+            String::from_str(env, "Call initialize() before settlement")
+        }
+        OptionsError::Unauthorized => {
+            String::from_str(env, "Caller is not authorized for this operation")
+        }
+        OptionsError::InvalidOption => String::from_str(env, "Option id does not exist"),
+        OptionsError::NotExpired => {
+            String::from_str(env, "Wait until after expiration_time then call expire()")
+        }
+        OptionsError::AlreadyExercised => String::from_str(
+            env,
+            "Option fully exercised; no further settlement possible",
+        ),
+        OptionsError::AlreadyExpired => String::from_str(
+            env,
+            "Option already expired; no further settlement possible",
+        ),
+        OptionsError::ZeroAmount => String::from_str(env, "Provide a positive exercise amount"),
+        OptionsError::InvalidPrice => {
+            String::from_str(env, "Oracle returned invalid price; fix oracle and retry")
+        }
+        OptionsError::TooEarly => String::from_str(env, "Wait until opening_time to exercise"),
+        OptionsError::ExerciseWindowClosed => String::from_str(
+            env,
+            "Exercise window closed; call expire() to return collateral",
+        ),
+        OptionsError::InvalidExerciseWindow => {
+            String::from_str(env, "opening_time must be strictly before expiration_time")
+        }
+        OptionsError::InsufficientFreeCollateral => {
+            String::from_str(env, "Deposit more collateral or reduce withdrawal amount")
+        }
+        OptionsError::ExceedsCollateral => {
+            String::from_str(env, "Reduce amount to at most remaining collateral")
+        }
+        OptionsError::MathOverflow => String::from_str(env, "Amount too large; reduce and retry"),
+        OptionsError::OracleObservationMissing => {
+            String::from_str(env, "Oracle has no observation; provide one and retry")
+        }
+        OptionsError::StaleOracleObservation => {
+            String::from_str(env, "Oracle observation is stale; update and retry")
+        }
+        OptionsError::InvalidMaxAge => {
+            String::from_str(env, "Oracle max age must be greater than zero")
+        }
+        OptionsError::CancellationWindowClosed => {
+            String::from_str(env, "Cancellation window closed; call expire() instead")
+        }
+        OptionsError::AlreadyCancelled => {
+            String::from_str(env, "Option cancelled; no further settlement possible")
+        }
+        OptionsError::StaleConfig => String::from_str(
+            env,
+            "Refresh fingerprint with get_config_fingerprint() and retry",
+        ),
+        OptionsError::SettlementStateChanged => String::from_str(
+            env,
+            "Read get_settlement_state() and resume from new exercised_amount",
+        ),
+        OptionsError::ConcurrentModification => String::from_str(
+            env,
+            "Read get_settlement_sequence() and retry with new value",
+        ),
+        OptionsError::ReentrantSettlement => {
+            String::from_str(env, "Settlement in progress; wait and retry")
+        }
+    }
 }
