@@ -66,12 +66,9 @@ pub fn update_tick(
     let liquidity_gross_before = info.liquidity_gross;
     let magnitude = liquidity_delta.unsigned_abs();
 
-    // Update gross liquidity (always positive)
-    // Mint uses (+ at lower, - at upper); burn uses (- at lower, + at upper).
-    // The boundary and sign together distinguish additions from removals.
-    let is_addition = upper == (liquidity_delta < 0);
-    let gross_delta = liquidity_delta.unsigned_abs();
-    let liquidity_gross_after = if is_addition {
+    // Update gross liquidity (always non-negative): positive delta adds liquidity
+    // at both boundaries; negative delta removes liquidity at both boundaries.
+    let liquidity_gross_after = if liquidity_delta < 0 {
         info.liquidity_gross
             .checked_sub(magnitude)
             .ok_or(ClmmError::InsufficientLiquidity)?
