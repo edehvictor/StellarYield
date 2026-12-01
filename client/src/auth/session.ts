@@ -13,7 +13,11 @@ import { getAdapter } from "./walletAdapters";
 import { getApiBaseUrl } from "../lib/api";
 
 const STORAGE_KEY = "stellar-yield.wallet-session";
+const STORAGE_REVISION_KEY = `${STORAGE_KEY}.revision`;
 const BROADCAST_CHANNEL_NAME = "stellar-yield-wallet-session";
+const SESSION_MUTATION_LOCK = "stellar-yield-wallet-session-mutation";
+
+let sessionMutationQueue: Promise<void> = Promise.resolve();
 
 export const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 export const STALE_THRESHOLD_MS = 30 * 60 * 1000;
@@ -29,6 +33,7 @@ export type WalletLifecycleStage =
   | "backend_verification"
   | "session_restore"
   | "session_persistence"
+  | "session_conflict"
   | "transaction_signing";
 
 const WALLET_LIFECYCLE_DIAGNOSTICS: Record<
@@ -66,6 +71,10 @@ const WALLET_LIFECYCLE_DIAGNOSTICS: Record<
   session_persistence: {
     label: "session persistence",
     remediation: "Enable browser storage and retry; the previous wallet session was kept.",
+  },
+  session_conflict: {
+    label: "concurrent session update",
+    remediation: "The wallet session changed during this operation. Review the current session and retry.",
   },
   transaction_signing: {
     label: "transaction signing",
@@ -166,6 +175,68 @@ interface VerifyResponse {
   walletAddressType: "account" | "contract";
   acceptedSignerTypes: string[];
   authConfigFingerprint?: string;
+  /** Echo of the operation identity sent with the request (#1880). */
+  operationId?: string;
+  /** True when the server answered a safe retry from its recorded outcome. */
+  replayed?: boolean;
+}
+
+/**
+ * Generate a unique operation identity for one challenge verification.
+ * The same id is reused when the identical request is retried, so the server
+ * can answer the retry from its recorded outcome instead of rejecting it as a
+ * challenge replay (#1880).
+ */
+export function createWalletOperationId(): string {
+  const cryptoApi = globalThis.crypto as Crypto | undefined;
+  if (cryptoApi && typeof cryptoApi.randomUUID === "function") {
+    return `wallet-verify-${cryptoApi.randomUUID()}`;
+  }
+  return `wallet-verify-${Date.now().toString(36)}-${Math.random()
+    .toString(36)
+    .slice(2, 12)}`;
+}
+
+/** Maximum number of times one verify request is sent with the same identity. */
+export const VERIFY_SAFE_RETRY_ATTEMPTS = 2;
+
+/**
+ * POST one verification request, retrying transport failures and 5xx
+ * responses with the exact same body and operation identity. Because the
+ * identity is stable, a retry after a lost success response is answered with
+ * the recorded outcome and never applies the verification twice.
+ */
+async function postVerifyWithSafeRetry(body: {
+  walletAddress: string;
+  sessionKeyAddress?: string;
+  challenge: string;
+  signature: string;
+  operationId: string;
+}): Promise<Response> {
+  const serialized = JSON.stringify(body);
+  let lastError: unknown;
+  for (let attempt = 0; attempt < VERIFY_SAFE_RETRY_ATTEMPTS; attempt += 1) {
+    try {
+      const response = await fetch(`${getApiBaseUrl()}/api/auth/verify`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Idempotency-Key": body.operationId,
+        },
+        body: serialized,
+      });
+      if (response.status >= 500 && attempt + 1 < VERIFY_SAFE_RETRY_ATTEMPTS) {
+        lastError = new Error(`verify responded ${response.status}`);
+        continue;
+      }
+      return response;
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  throw lastError instanceof Error
+    ? lastError
+    : new Error("Unable to verify smart wallet session.");
 }
 
 interface VerifyAttemptResult {
@@ -221,6 +292,7 @@ export type SessionRecoveryStatus =
   | "recovered"        // Session is valid and provider is available
   | "degraded"         // Session loaded but provider unavailable or re-verification failed
   | "expired"          // Session exceeded TTL — cleared
+  | "superseded"       // A newer session mutation won while recovery was in flight
   | "no_session";      // Nothing in storage
 
 export interface SessionRecoveryResult {
@@ -241,10 +313,23 @@ export interface SessionRecoveryResult {
  *     than clearing the session so the user can still read data.
  *  5. Persist the updated session and broadcast `session-update` to other tabs.
  *
- * Never throws — all errors are captured as `degraded` status so the caller
- * can choose whether to prompt the user to reconnect.
+ * Provider and verification errors become `degraded`; persistence errors still
+ * throw so callers do not mistake an unsaved recovery for a successful one.
  */
-export async function recoverSession(): Promise<SessionRecoveryResult> {
+let recoverInFlight: Promise<SessionRecoveryResult> | null = null;
+
+export function recoverSession(): Promise<SessionRecoveryResult> {
+  // Duplicate submissions (e.g. a double-mounted effect) share one in-flight
+  // recovery so verification and persistence run only once.
+  if (!recoverInFlight) {
+    recoverInFlight = recoverSessionOnce().finally(() => {
+      recoverInFlight = null;
+    });
+  }
+  return recoverInFlight;
+}
+
+async function recoverSessionOnce(): Promise<SessionRecoveryResult> {
   const session = loadStoredSession();
 
   if (!session) {
@@ -252,7 +337,10 @@ export async function recoverSession(): Promise<SessionRecoveryResult> {
   }
 
   if (isSessionExpired(session)) {
-    clearStoredSession();
+    const cleared = await clearStoredSession(snapshot.revision);
+    if (!cleared) {
+      return getSupersededRecoveryResult();
+    }
     return { status: "expired", session: null };
   }
 
@@ -275,7 +363,9 @@ export async function recoverSession(): Promise<SessionRecoveryResult> {
     recovered.providerAvailable = available;
 
     if (!available) {
-      saveSession(recovered);
+      if (!(await saveSession(recovered, snapshot.revision))) {
+        return getSupersededRecoveryResult();
+      }
       return { status: "degraded", session: recovered };
     }
   } else {
@@ -293,13 +383,17 @@ export async function recoverSession(): Promise<SessionRecoveryResult> {
     } else {
       recovered.providerAvailable = false;
       recovered.lastActivityAt = new Date().toISOString();
-      saveSession(recovered);
+      if (!(await saveSession(recovered, snapshot.revision))) {
+        return getSupersededRecoveryResult();
+      }
       return { status: "degraded", session: recovered };
     }
   }
 
   recovered.lastActivityAt = new Date().toISOString();
-  saveSession(recovered);
+  if (!(await saveSession(recovered, snapshot.revision))) {
+    return getSupersededRecoveryResult();
+  }
   return { status: "recovered", session: recovered };
 }
 
@@ -341,25 +435,106 @@ export function isSessionStale(session: WalletSession): boolean {
   return idle > STALE_THRESHOLD_MS;
 }
 
-export function clearStoredSession() {
-  window.localStorage.removeItem(STORAGE_KEY);
-  broadcastSessionEvent({ type: "disconnect", payload: null });
+export async function clearStoredSession(expectedRevision?: string): Promise<boolean> {
+  return withSessionMutationLock(() => {
+    if (expectedRevision !== undefined && readSessionRevision() !== expectedRevision) {
+      return false;
+    }
+
+    writeSessionRevision(createSessionRevision());
+    try {
+      window.localStorage.removeItem(STORAGE_KEY);
+    } catch {
+      throw new WalletLifecycleError("session_persistence");
+    }
+    broadcastSessionEvent({ type: "disconnect", payload: null });
+    return true;
+  });
 }
 
-function saveSession(session: WalletSession) {
+interface StoredSessionSnapshot {
+  revision: string;
+  session: WalletSession | null;
+}
+
+async function readSessionSnapshot(): Promise<StoredSessionSnapshot> {
+  return withSessionMutationLock(() => ({
+    revision: readSessionRevision(),
+    session: loadStoredSession(),
+  }));
+}
+
+async function saveSession(
+  session: WalletSession,
+  expectedRevision: string,
+): Promise<boolean> {
+  return withSessionMutationLock(() => {
+    if (readSessionRevision() !== expectedRevision) {
+      return false;
+    }
+
+    try {
+      writeSessionRevision(createSessionRevision());
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(session));
+    } catch {
+      throw new WalletLifecycleError("session_persistence");
+    }
+
+    try {
+      broadcastSessionEvent({ type: "session-update", payload: session });
+    } catch {
+      console.warn("[wallet] lifecycle diagnostic", {
+        stage: "session_persistence",
+        remediation: "Session was saved, but other tabs may need to reload.",
+      });
+    }
+    return true;
+  });
+}
+
+async function getSupersededRecoveryResult(): Promise<SessionRecoveryResult> {
+  const snapshot = await readSessionSnapshot();
+  return {
+    status: "superseded",
+    session: snapshot.session,
+  };
+}
+
+function readSessionRevision(): string {
   try {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(session));
+    return window.localStorage.getItem(STORAGE_REVISION_KEY) ?? "";
   } catch {
-    throw new WalletLifecycleError("session_persistence");
+    throw new WalletLifecycleError("session_restore");
+  }
+}
+
+function writeSessionRevision(revision: string): void {
+  window.localStorage.setItem(STORAGE_REVISION_KEY, revision);
+}
+
+function createSessionRevision(): string {
+  const cryptoObj = globalThis.crypto as Crypto & { randomUUID?: () => string };
+  if (typeof cryptoObj?.randomUUID === "function") {
+    return cryptoObj.randomUUID();
+  }
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+}
+
+async function withSessionMutationLock<T>(operation: () => T | Promise<T>): Promise<T> {
+  if (typeof navigator !== "undefined" && navigator.locks) {
+    return navigator.locks.request(SESSION_MUTATION_LOCK, operation);
   }
 
+  const previous = sessionMutationQueue;
+  let release!: () => void;
+  sessionMutationQueue = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await previous;
   try {
-    broadcastSessionEvent({ type: "session-update", payload: session });
-  } catch {
-    console.warn("[wallet] lifecycle diagnostic", {
-      stage: "session_persistence",
-      remediation: "Session was saved, but other tabs may need to reload.",
-    });
+    return await operation();
+  } finally {
+    release();
   }
 }
 
@@ -452,21 +627,15 @@ async function verifySmartWalletSession(
         signer.sign(Buffer.from(challengePayload.challenge, "utf8")),
       );
 
-      const verificationResponse = await fetch(
-        `${getApiBaseUrl()}/api/auth/verify`,
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify({
-            walletAddress: session.walletAddress,
-            sessionKeyAddress: session.sessionKeyAddress,
-            challenge: challengePayload.challenge,
-            signature,
-          }),
-        },
-      );
+      // One operation identity per challenge: a fresh challenge is a new
+      // operation, while transport retries of this request reuse the id.
+      const verificationResponse = await postVerifyWithSafeRetry({
+        walletAddress: session.walletAddress,
+        sessionKeyAddress: session.sessionKeyAddress,
+        challenge: challengePayload.challenge,
+        signature,
+        operationId: createWalletOperationId(),
+      });
 
       let verificationPayload: Partial<VerifyResponse> & { code?: string } = {};
       try {
@@ -524,8 +693,48 @@ function isExtensionProvider(
   return providerId === "freighter" || providerId === "xbull" || providerId === "albedo";
 }
 
-export async function connectWalletSession(
+/**
+ * In-flight connect operations keyed by operation identity
+ * (provider + normalised identifier). See {@link connectWalletSession}.
+ */
+const connectInFlight = new Map<string, Promise<WalletSession>>();
+
+export function getConnectOperationKey(options: ConnectWalletOptions = {}): string {
+  const providerId = options.providerId ?? "freighter";
+  if (isExtensionProvider(providerId)) {
+    return providerId;
+  }
+  return `${providerId}:${options.identifier?.trim().toLowerCase() ?? ""}`;
+}
+
+/**
+ * Connect a wallet and persist the resulting session.
+ *
+ * Duplicate submissions (double clicks, repeated Enter presses, re-rendered
+ * effects) for the same operation identity share a single in-flight
+ * operation: the provider is prompted once, one session key is generated, one
+ * verification is performed and the session is persisted once. Every caller
+ * receives the same session. Once the operation settles, a new call starts a
+ * fresh attempt, so retrying after a failure is always possible. A failure
+ * never replaces the previously persisted session (#1880).
+ */
+export function connectWalletSession(
   options: ConnectWalletOptions = {},
+): Promise<WalletSession> {
+  const key = getConnectOperationKey(options);
+  const existing = connectInFlight.get(key);
+  if (existing) {
+    return existing;
+  }
+  const operation = connectWalletSessionOnce(options).finally(() => {
+    connectInFlight.delete(key);
+  });
+  connectInFlight.set(key, operation);
+  return operation;
+}
+
+async function connectWalletSessionOnce(
+  options: ConnectWalletOptions,
 ): Promise<WalletSession> {
   const providerId = options.providerId ?? "freighter";
   const origin = createSessionOrigin();
@@ -570,7 +779,9 @@ export async function connectWalletSession(
       origin,
       providerAvailable: true,
     };
-    saveSession(session);
+    if (!(await saveSession(session, revision))) {
+      throw new WalletLifecycleError("session_conflict");
+    }
     return session;
   }
 
@@ -613,6 +824,8 @@ export async function connectWalletSession(
   // Persist the session snapshot only after verification/refresh completes.
   // Stale wallet-auth config responses trigger a fresh challenge retry above and
   // never mutate previously persisted wallet sessions during this connect flow.
-  saveSession(session);
+  if (!(await saveSession(session, revision))) {
+    throw new WalletLifecycleError("session_conflict");
+  }
   return session;
 }
