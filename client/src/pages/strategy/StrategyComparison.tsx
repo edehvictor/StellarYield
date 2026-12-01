@@ -35,6 +35,8 @@ import {
   type StrategyYield,
 } from './strategyComparisonExport';
 import { formatShortFingerprint } from '../../../../shared/types/strategyComparisonConfigFingerprint';
+import { runWithStrategyComparisonContext } from '../../features/strategies/strategyComparisonContext';
+import type { SimulationContext } from '@stellaryield/sdk';
 
 const STRATEGY_THEMES: Record<string, { bg: string; text: string; shadow: string }> = {
   Blend: { bg: 'from-violet-500/20 to-indigo-600/20', text: 'text-indigo-400', shadow: 'shadow-indigo-500/20' },
@@ -55,6 +57,8 @@ export default function StrategyComparison() {
   const [comparisonVersion, setComparisonVersion] = useState<number>(1);
   const [selectedStrategyId, setSelectedStrategyId] = useState<string | null>(null);
   const [conflictNotice, setConflictNotice] = useState<string | null>(null);
+  const [validationWarning, setValidationWarning] = useState<string | null>(null);
+  const [comparisonContext, setComparisonContext] = useState<SimulationContext | null>(null);
   const [isUpdatingSelection, setIsUpdatingSelection] = useState(false);
   const [selectionNotice, setSelectionNotice] = useState<string | null>(null);
   const pendingSelectionRef = useRef<{ strategyId: string; operationIdentity: string } | null>(null);
@@ -64,9 +68,16 @@ export default function StrategyComparison() {
     try {
       setError(null);
       setConflictNotice(null);
+      setValidationWarning(null);
       setLoading(true);
 
-      const res = await fetch(apiUrl('/api/yields'));
+      const { result: res, context } = await runWithStrategyComparisonContext(
+        () => fetch(apiUrl('/api/yields')),
+        {
+          onTransition: 'refresh',
+          stateSnapshot: { strategies: data, selectedStrategyId, comparisonVersion },
+        },
+      );
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const yields: unknown = await res.json();
       // A payload that is not a list is a failed fetch: keep the strategies
@@ -90,6 +101,7 @@ export default function StrategyComparison() {
       }
 
       setData(strategies);
+      setComparisonContext(context);
     } catch (err: unknown) {
       // Strategies already on screen stay; the refresh banner reports the
       // failure and offers a retry.
@@ -117,6 +129,20 @@ export default function StrategyComparison() {
       setSelectionNotice(null);
       setIsUpdatingSelection(true);
 
+      if (!comparisonContext) {
+        throw new Error('Refresh the strategy comparison before selecting a strategy.');
+      }
+
+      const { result: res, observedContext } = await runWithStrategyComparisonContext(
+        () => selectStrategySafely(wallet, stratId, 1000, {
+          expectedVersion: comparisonVersion,
+        }),
+        {
+          expected: comparisonContext,
+          onTransition: 'reject',
+          stateSnapshot: { selectedStrategyId, comparisonVersion },
+        },
+      );
       const res = await selectStrategySafely(wallet, stratId, 1000, {
         expectedVersion: comparisonVersion,
         operationIdentity,
@@ -125,6 +151,7 @@ export default function StrategyComparison() {
       pendingSelectionRef.current = null;
       setSelectedStrategyId(stratId);
       setComparisonVersion(res.version);
+      setComparisonContext(observedContext);
     } catch (err: unknown) {
       if (err instanceof StrategyComparisonConflictError) {
         pendingSelectionRef.current = null;
@@ -142,6 +169,7 @@ export default function StrategyComparison() {
           `Could not confirm the ${strategyName} selection. Your current selection and allocations are unchanged on this screen; select ${strategyName} again to retry safely.`,
         );
       } else {
+        setValidationWarning(`${getErrorMessage(err)} Refresh the comparison before trying again.`);
         pendingSelectionRef.current = null;
         setSelectionNotice(getErrorMessage(err));
       }
@@ -305,6 +333,12 @@ export default function StrategyComparison() {
           >
             Dismiss
           </button>
+        </div>
+      )}
+
+      {validationWarning && (
+        <div role="alert" data-testid="strategy-context-warning" className="p-4 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-200 text-sm">
+          {validationWarning}
         </div>
       )}
 
