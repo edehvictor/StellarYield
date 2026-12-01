@@ -88,6 +88,17 @@ describe("Soroban SDK Bindings & Lifecycle", () => {
     });
   });
 
+  it("provides privacy-safe stage and remediation context for contract failures", () => {
+    const error = parseContractError(new Error("Error(Contract, #5)"), "secret-xdr");
+    expect(error).toMatchObject({
+      diagnosticContext: {
+        stage: "submit",
+        remediation: "inspect the transaction status before retrying",
+      },
+    });
+    expect(JSON.stringify(error.diagnosticContext)).not.toContain("secret-xdr");
+  });
+
   describe("Signer Adapters", () => {
     it("ServerKeypairSigner signs unsigned XDR envelope", async () => {
       const signer = new ServerKeypairSigner(sourceKeypair);
@@ -119,6 +130,22 @@ describe("Soroban SDK Bindings & Lifecycle", () => {
       });
 
       expect(signedXdr).not.toBe(unsignedXdr);
+    });
+
+    it("refreshes the wallet snapshot and rejects account changes during signing", async () => {
+      let calls = 0;
+      const provider = {
+        getPublicKey: async () => {
+          calls += 1;
+          return calls < 2 ? sourceKeypair.publicKey() : Keypair.random().publicKey();
+        },
+        signTransaction: async (xdr: string) => xdr,
+      };
+      const signer = new FreighterSigner(provider);
+
+      await expect(signer.signTransaction(createUnsignedXdr(), {
+        networkPassphrase: dummyPassphrase,
+      })).rejects.toThrow("configuration changed");
     });
   });
 
