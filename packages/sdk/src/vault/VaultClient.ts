@@ -26,6 +26,23 @@ import { toTokenUnits } from "../types";
 import type { TokenAmount, VaultConfig } from "../types";
 import { validateEndpointUrl, normalizeEndpointUrl } from "../endpoint";
 import { buildSdkFailureDiagnostics } from "../diagnostics";
+import type { NetworkName } from "../network";
+import { bindSimulationContext, type SimulationContext } from "../simulationContext";
+
+/**
+ * Options that give one logical operation a stable identity across retries.
+ *
+ * Supply an `idempotencyKey` when a retry may rebuild and re-sign the
+ * transaction (for example after a timeout): the same key and arguments
+ * produce the same `operationId`, so submit() reuses the first transaction
+ * hash instead of applying the effect twice. The key never goes on-chain.
+ */
+export interface OperationIdentityOptions {
+  /** Stable caller-supplied key for safe retries of this operation. */
+  idempotencyKey?: string;
+  /** Explicit operation id; prefer `idempotencyKey` for normal retries. */
+  operationId?: string;
+}
 
 /**
  * Options that give one logical operation a stable identity across retries.
@@ -80,12 +97,14 @@ interface PreparedRequest {
 }
 
 export class VaultClient {
-  public readonly generatedClient: GeneratedVaultClient;
+  public generatedClient: GeneratedVaultClient;
   public readonly contractId: string;
   public readonly networkPassphrase: string;
-  public readonly rpcUrl: string;
+  public rpcUrl: string;
   public readonly specHash: string;
   public readonly configFingerprint?: string;
+  /** Canonical network id, when supplied in the config (#1857). */
+  public readonly network?: NetworkName;
 
   constructor(config: VaultConfig) {
     const rpcValidation = validateEndpointUrl(config.rpcUrl);
@@ -113,6 +132,15 @@ export class VaultClient {
 
     if (config.specHash && config.specHash !== YIELD_VAULT_SPEC_HASH) {
       throw new SpecMismatchError(YIELD_VAULT_SPEC_HASH, config.specHash);
+    }
+
+    // Reject a network id whose well-known passphrase disagrees with the
+    // configured passphrase before any client state is built (#1857).
+    if (config.network !== undefined) {
+      this.network = bindSimulationContext({
+        network: config.network,
+        networkPassphrase: config.networkPassphrase,
+      }).network;
     }
 
     this.generatedClient = new GeneratedVaultClient({
@@ -145,7 +173,14 @@ export class VaultClient {
         false
       );
     }
-    (this as any).rpcUrl = normalizeEndpointUrl(rpcUrl);
+    // Apply atomically: update the URL and rebuild the generated client together
+    // so a partial update can never leave the client bound to a stale endpoint.
+    this.rpcUrl = normalizeEndpointUrl(rpcUrl);
+    this.generatedClient = new GeneratedVaultClient({
+      contractId: this.contractId,
+      networkPassphrase: this.networkPassphrase,
+      rpcUrl: this.rpcUrl,
+    });
   }
 
   private initMethods() {
@@ -323,6 +358,7 @@ export class VaultClient {
           : {}),
         specHash: this.specHash,
         configFingerprint: this.configFingerprint,
+        ...(this.network ? { network: this.network } : {}),
       };
 
       return new PreparedTransaction<TResult>(rawXdr, meta);
@@ -336,6 +372,20 @@ export class VaultClient {
 
   public getConfigFingerprint(): string | undefined {
     return this.configFingerprint;
+  }
+
+  /**
+   * Network / contract / version identity this client simulates against
+   * (#1857). Pass it as `expected` to `runWithSimulationContext`, or combine
+   * it with the current ledger as `expectedContext` when signing/submitting.
+   */
+  public getSimulationContext(): SimulationContext {
+    return bindSimulationContext({
+      network: this.network,
+      networkPassphrase: this.networkPassphrase,
+      contractId: this.contractId,
+      contractVersion: this.specHash,
+    });
   }
 
   // Read-only view methods

@@ -18,12 +18,6 @@ import {
 } from "../../../shared/types/quoteAssumptionFingerprint";
 import type { ZapQuoteRouteAssumptions } from "../../../shared/types/routeAssumptions";
 import { buildZapQuoteRouteAssumptions } from "./routeAssumptionsService";
-import {
-  applySlippageFloor,
-  mulDivFloor,
-  parseStroopsAmount,
-  sanitizeSlippageFraction,
-} from "./stroopsMath";
 
 export interface ZapQuoteBody {
   inputTokenContract: string;
@@ -231,17 +225,14 @@ export function detectFeeDrift(
 
 const rpcUrl = process.env.SOROBAN_RPC_URL ?? "https://soroban-testnet.stellar.org";
 
-/**
- * Checked `amountIn * numerator / denominator` (floor). A zero or invalid
- * denominator/numerator yields "0" instead of throwing, preserving the prior
- * fallback behavior; overflow past i128 still throws via {@link mulDivFloor}.
- */
 function mulDivStroops(amountIn: string, numerator: string, denominator: string): string {
-  const n = /^\d+$/.test(numerator) ? BigInt(numerator) : null;
-  const d = /^\d+$/.test(denominator) ? BigInt(denominator) : null;
-  if (n === null || d === null) return "0";
-  const result = mulDivFloor(parseStroopsAmount(amountIn), n, d);
-  return result === null ? "0" : result.toString();
+  const a = BigInt(amountIn);
+  const n = BigInt(numerator);
+  const d = BigInt(denominator);
+  if (d === BigInt(0)) {
+    return "0";
+  }
+  return ((a * n) / d).toString();
 }
 
 export function getAssetConfigVersion(): string {
@@ -251,7 +242,11 @@ export function getAssetConfigVersion(): string {
 }
 
 export function computeRouteHash(path: { contractId: string }[]): string {
-  const ids = path.map(p => p.contractId).join("->");
+  if (!Array.isArray(path)) return "";
+  const ids = path
+    .filter((p) => p && typeof p === "object" && typeof p.contractId === "string")
+    .map((p) => p.contractId)
+    .join("->");
   return crypto.createHash("sha256").update(ids).digest("hex");
 }
 
@@ -395,27 +390,20 @@ export async function getZapQuote(body: ZapQuoteBody): Promise<ZapQuoteResult> {
 
   const yieldData = await getYieldData();
   const protocolData = yieldData.find(y => y.protocolName.toLowerCase() === protocol.toLowerCase());
-  // Guard TVL: NaN/Infinity/negative would make BigInt() throw or poison the model.
-  const rawTvl = protocolData?.tvl;
-  const tvlNumber =
-    typeof rawTvl === "number" && Number.isFinite(rawTvl) && rawTvl >= 0 ? rawTvl : 10_000_000;
-  const tvl = BigInt(Math.floor(tvlNumber));
+  const tvl = BigInt(Math.floor(protocolData?.tvl || 10_000_000));
 
-  // Validate first so zero / negative / over-i128 amounts fail before any math.
-  const amountIn = parseStroopsAmount(body.amountInStroops);
-  const slippage = sanitizeSlippageFraction(model.calculateSlippage(amountIn, tvl), 0);
+  const amountIn = BigInt(body.amountInStroops);
+  const slippage = model.calculateSlippage(amountIn, tvl);
 
-  // User tolerance is clamped to [0.001, 0.15]; non-finite input is ignored.
-  const userSlippage =
-    typeof body.slippageTolerance === "number" && Number.isFinite(body.slippageTolerance)
-      ? Math.min(Math.max(body.slippageTolerance, 0.001), 0.15)
-      : slippage;
+  const userSlippage = body.slippageTolerance !== undefined
+    ? Math.min(Math.max(body.slippageTolerance, 0.001), 0.15)
+    : slippage;
 
   const effectiveSlippage = Math.max(slippage, userSlippage);
 
-  // Integer-only: slippage rounded to 1e-6, minimum output rounded down.
   const expectedOut = BigInt(sim.expectedAmountOutStroops);
-  const outAfterSlippage = applySlippageFloor(expectedOut, effectiveSlippage);
+  const multiplier = 1 - effectiveSlippage;
+  const outAfterSlippage = (expectedOut * BigInt(Math.floor(multiplier * 10000))) / BigInt(10000);
 
   const now = Date.now();
   const quotedAtMs = new Date(quotedAt).getTime();
@@ -491,9 +479,7 @@ export type ZapQuoteVerification =
 
 /**
  * Codes a client can recover from by requesting a fresh quote (as opposed to
- * changing inputs or an unrecoverable internal failure). Stale or untrusted
- * transaction review configuration/assumption snapshots are refreshable because
- * verification is read-only and preserves existing state/balances.
+ * changing inputs or an unrecoverable internal failure).
  */
 export const RECOVERABLE_VERIFY_ERROR_CODES: ReadonlySet<ZapQuoteVerificationErrorCode> =
   new Set<ZapQuoteVerificationErrorCode>([
@@ -502,7 +488,6 @@ export const RECOVERABLE_VERIFY_ERROR_CODES: ReadonlySet<ZapQuoteVerificationErr
     "ROUTE_MISMATCH",
     "UNSUPPORTED_ASSET",
     "ASSUMPTION_DRIFT",
-    "INVALID_FINGERPRINT",
   ]);
 
 /**
@@ -557,6 +542,21 @@ export function verifyZapQuote(quote: unknown): ZapQuoteVerification {
     return { valid: false, reason: "Invalid quote format", errorCode: "INVALID_QUOTE" };
   }
   const q = quote as Record<string, unknown>;
+
+  // Validate malformed external fields at boundary (#1889)
+  if (q.assumptionFingerprint !== undefined && q.assumptionFingerprint !== null) {
+    if (typeof q.assumptionFingerprint !== "string" || !/^(?:0x|qaf-)?([a-fA-F0-9]{64})$/.test(String(q.assumptionFingerprint).trim())) {
+      return { valid: false, reason: "Malformed quote assumption fingerprint", errorCode: "INVALID_QUOTE" };
+    }
+  }
+
+  if (q.slippageApplied !== undefined && q.slippageApplied !== null) {
+    const s = Number(q.slippageApplied);
+    if (!Number.isFinite(s) || s < 0) {
+      return { valid: false, reason: "Invalid slippage in quote", errorCode: "INVALID_QUOTE" };
+    }
+  }
+
   if (isQuoteExpired(q as ZapQuoteExpiryInput)) {
     return { valid: false, reason: "Quote has expired", errorCode: "STALE_QUOTE" };
   }
@@ -564,8 +564,13 @@ export function verifyZapQuote(quote: unknown): ZapQuoteVerification {
   if (q.assetConfigVersion !== currentVersion) {
     return { valid: false, reason: "Asset configuration has drifted", errorCode: "CONFIG_DRIFT" };
   }
-  if (!q.path || !Array.isArray(q.path)) {
+  if (!q.path || !Array.isArray(q.path) || q.path.length === 0) {
     return { valid: false, reason: "Invalid path in quote", errorCode: "ROUTE_MISMATCH" };
+  }
+  for (const hop of q.path) {
+    if (!hop || typeof hop !== "object" || typeof (hop as any).contractId !== "string" || !(hop as any).contractId.trim()) {
+      return { valid: false, reason: "Invalid or malformed path hop in quote", errorCode: "ROUTE_MISMATCH" };
+    }
   }
   const path = q.path as { contractId: string }[];
   const currentRouteHash = computeRouteHash(path);
@@ -583,7 +588,7 @@ export function verifyZapQuote(quote: unknown): ZapQuoteVerification {
       return { valid: false, reason: `Asset ${hop.contractId} is no longer supported`, errorCode: "UNSUPPORTED_ASSET" };
     }
   }
-  // Check slippage exceeded — reject quotes where applied slippage exceeds maximum threshold
+  // Check slippage exceeded
   if (typeof q.slippageApplied === "number" && q.slippageApplied > 0.15) {
     return { valid: false, reason: `Slippage ${(q.slippageApplied * 100).toFixed(2)}% exceeds maximum allowed threshold of 15%`, errorCode: "SLIPPAGE_EXCEEDED" };
   }
