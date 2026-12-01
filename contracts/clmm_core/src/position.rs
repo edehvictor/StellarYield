@@ -111,17 +111,42 @@ pub fn calculate_uncollected_fees(
         .checked_sub(position.fee_growth_inside_1_last_x128)
         .ok_or(ClmmError::CorruptedPosition)?;
 
-    let fees_0 = delta_0
-        .checked_mul(position.liquidity)
-        .ok_or(ClmmError::MathOverflow)?
-        / crate::math::Q128;
-
-    let fees_1 = delta_1
-        .checked_mul(position.liquidity)
-        .ok_or(ClmmError::MathOverflow)?
-        / crate::math::Q128;
+    let fees_0 = mul_div_q128(delta_0, position.liquidity)?;
+    let fees_1 = mul_div_q128(delta_1, position.liquidity)?;
 
     Ok((fees_0, fees_1))
+}
+
+/// Compute `floor(a * b / Q128)` (where `Q128 == u128::MAX`) using exact
+/// 256-bit intermediate arithmetic so valid fee accruals never overflow `u128`.
+fn mul_div_q128(a: u128, b: u128) -> Result<u128, ClmmError> {
+    let a_lo = a & 0xFFFF_FFFF_FFFF_FFFF;
+    let a_hi = a >> 64;
+    let b_lo = b & 0xFFFF_FFFF_FFFF_FFFF;
+    let b_hi = b >> 64;
+
+    let ll = a_lo * b_lo;
+    let lh = a_lo * b_hi;
+    let hl = a_hi * b_lo;
+    let hh = a_hi * b_hi;
+
+    let mid = (ll >> 64) + (lh & 0xFFFF_FFFF_FFFF_FFFF) + (hl & 0xFFFF_FFFF_FFFF_FFFF);
+    let lo = (ll & 0xFFFF_FFFF_FFFF_FFFF) | (mid << 64);
+    let hi = hh + (lh >> 64) + (hl >> 64) + (mid >> 64);
+
+    let (sum, carry) = hi.overflowing_add(lo);
+    let extra = if carry {
+        if sum >= u128::MAX - 1 {
+            2
+        } else {
+            1
+        }
+    } else if sum == u128::MAX {
+        1
+    } else {
+        0
+    };
+    hi.checked_add(extra).ok_or(ClmmError::MathOverflow)
 }
 
 /// Validate position ownership.
