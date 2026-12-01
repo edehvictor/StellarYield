@@ -90,6 +90,25 @@ and context binding.
 
 ---
 
+## stablecoin_manager — `Error`
+
+Source: `contracts/stablecoin_manager/src/lib.rs`. Oracle clock rules: [`docs/contracts/stablecoin-manager-price-clock.md`](../docs/contracts/stablecoin-manager-price-clock.md).
+
+| Code | Name                     | Meaning                                                          | Remediation                                                   |
+| ---- | ------------------------ | ---------------------------------------------------------------- | ------------------------------------------------------------- |
+| 1    | `NotInitialized`         | Contract not initialized                                         | Call `initialize()` first                                     |
+| 2    | `AlreadyInitialized`     | `initialize()` called twice                                      | No action needed                                              |
+| 3    | `Unauthorized`           | Caller not allowed (e.g. liquidating a healthy CDP)              | Use the correct caller; check the CDP's collateral ratio      |
+| 4    | `ZeroAmount`             | Amount is zero                                                   | Pass a positive amount                                        |
+| 5    | `InsufficientCollateral` | Collateral ratio would fall below the required ratio             | Add collateral or reduce the amount                           |
+| 6    | `PositionUnderMcr`       | Position is below the maintenance ratio                          | Add collateral or repay debt                                  |
+| 7    | `NoCdpFound`             | Account has no CDP                                               | Open a position with `mint_s_usd`                             |
+| 8    | `InvalidRatio`           | Collateral ratio parameters are invalid                          | Check the ratios passed to `initialize()`                     |
+| 9    | `PriceStale`             | Oracle quote is older than 3600 s, or missing                    | Refresh the oracle                                            |
+| 10   | `PriceFromFuture`        | Oracle quote is stamped later than the ledger time allows        | Fix the oracle's clock or timestamping; quote is never used   |
+
+---
+
 ## isolated_lending — `IsolatedLendingError`
 
 Source: `contracts/isolated_lending/src/lib.rs`
@@ -132,23 +151,42 @@ and context binding.
 
 ## clmm_core — `ClmmError`
 
-Source: `contracts/clmm_core/src/lib.rs`
+Source: `contracts/clmm_core/src/lib.rs`. Position operations are journalled and
+rolled back on failure; see
+[the position accounting guide](../docs/clmm-position-accounting.md) and
+`docs/contracts/clmm-operations.md`.
 
-| Code | Name                    | Meaning                                                        | Remediation                                              |
-| ---- | ----------------------- | -------------------------------------------------------------- | -------------------------------------------------------- |
-| 1    | `NotInitialized`        | Pool has not been initialized                                  | Call `initialize()`                                      |
-| 2    | `AlreadyInitialized`    | `initialize()` called twice                                    | No action needed                                         |
-| 3    | `InvalidTick`           | Tick is not aligned to the pool's tick spacing or is out of range | Use a tick divisible by `TickSpacing` within ±887272 |
-| 4    | `InvalidTickRange`      | `tick_lower` is not below `tick_upper`                         | Order the range correctly                                |
-| 5    | `InsufficientLiquidity` | Burn or swap amount exceeds the available liquidity            | Burn no more than the position holds                     |
-| 6    | `InvalidAmount`         | Amount is zero or the required deposit exceeds a cap           | Pass a positive amount and sufficient caps               |
-| 7    | `PriceLimitExceeded`    | Swap price limit is on the wrong side of the current price     | Set the limit beyond the current price in the swap direction |
-| 8    | `Unauthorized`          | Caller is not the position owner                               | Use the position owner address                           |
-| 9    | `InvalidPosition`       | No position exists with this id                                | Check the position id                                    |
-| 10   | `DuplicateOperation`    | An operation identity was already consumed by a successful call | Reuse the identity only for a genuine retry of the same call; use a new one for a new operation |
-| 11   | `ConcurrentModification` | Position sequence does not match; position state was modified concurrently | Query current sequence via `get_position()` / `get_position_sequence()` and retry |
+| Code | Name                      | Meaning                                                                      | Remediation                                                               |
+| ---- | ------------------------- | ---------------------------------------------------------------------------- | ------------------------------------------------------------------------- |
+| 1    | `NotInitialized`          | Pool has not been initialized                                                | Call `initialize()`                                                       |
+| 2    | `AlreadyInitialized`      | `initialize()` ran twice                                                     | No action needed; the pool already exists                                 |
+| 3    | `InvalidTick`             | Tick is not aligned to the tick spacing or is out of range                   | Round the tick to a multiple of `tick_spacing` inside ±887272             |
+| 4    | `InvalidTickRange`        | `tick_lower >= tick_upper`                                                   | Pass a lower tick strictly below the upper tick                           |
+| 5    | `InsufficientLiquidity`   | Burn amount is zero or exceeds the position's liquidity                      | Read the position and burn at most `position.liquidity`                   |
+| 6    | `InvalidAmount`           | Mint amount is zero, or the deposit exceeds `amount0_max`/`amount1_max`      | Raise the maximums or lower the liquidity amount                          |
+| 7    | `PriceLimitExceeded`      | Swap price limit is on the wrong side of the current price                   | Pass a limit below spot for `zero_for_one`, above it otherwise            |
+| 8    | `Unauthorized`            | Caller is not the position owner                                             | Call from the position owner address                                      |
+| 9    | `InvalidPosition`         | Position id does not exist                                                   | Use an id returned by `mint`                                              |
+| 10   | `DuplicateOperation`      | An operation identity was already consumed by a successful call              | Reuse the identity only for a genuine retry; use a new one for a new operation |
+| 11   | `ConcurrentModification`  | Position sequence does not match the caller's `expected_sequence`            | Re-read `get_position_sequence()` and retry with the new sequence         |
+| 12   | `InvalidFee`              | `initialize()` fee is above `MAX_FEE_BPS` (10 000)                           | Pass a fee of at most 10 000 basis points                                 |
+| 13   | `InvalidTickSpacing`      | Tick spacing is zero, negative, above `MAX_TICK_SPACING`, or persisted that way | Pass a spacing in `1..=16 384`                                         |
+| 14   | `MathOverflow`            | Checked arithmetic overflowed or an amount does not fit `i128`               | Reduce the amount or the position size                                    |
+| 15   | `CorruptedPosition`       | Stored position record failed validation                                     | Repair the record; no state was changed                                   |
+| 16   | `InvalidSqrtPrice`        | `initialize()` sqrt price outside `MIN_SQRT_RATIO..=MAX_SQRT_RATIO`          | Pass an in-range Q64.96 price                                             |
+| 17   | `OperationPending`        | Another journalled operation is open for this owner                          | Wait for the in-flight call to finish, then retry                         |
+| 18   | `TokenTransferFailed`     | A token transfer returned an error and the journal rolled back               | Check balances and allowances; state and balances are unchanged           |
+| 19   | `StaleConfiguration`      | Live pool config or position config snapshot differs from initialization     | Verify pool configuration and position fingerprint before retrying        |
+| 20   | `WrongNetwork`            | Live ledger or caller context is not the network the pool state is bound to  | Read/write the pool on its bound network; retry with `get_pool_context()` |
+| 21   | `WrongContract`           | Caller context names a different pool deployment address                     | Use the context from `get_pool_context()` for this deployment             |
+| 22   | `WrongVersion`            | Stored state or caller context is not at the expected pool context version   | Refresh with `get_pool_context()` after `migrate()`; upgrade if downgraded |
 
-See `docs/contracts/clmm-operations.md` for identity scoping, optimistic concurrency, and retry rules.
+`mint`, `burn`, `collect`, and `swap` validate the caller's `PoolContext`
+(network, deployment, version) before any position read, math, transfer, or
+storage write. Read views (`get_position`, `get_position_sequence`,
+`get_current_tick`, `get_sqrt_price`, `get_liquidity`) enforce live network and
+version compatibility. See `docs/contracts/clmm-operations.md` for identity
+scoping, optimistic concurrency, context binding, and retry rules.
 
 ---
 
