@@ -1,6 +1,7 @@
-import { render, screen, waitFor, fireEvent } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import TransparencyDashboard from "./TransparencyDashboard";
+import { buildTransparencyDiagnostic } from "../../../../shared/types/transparencyDiagnostic";
 
 vi.mock("./transparencyServiceHealth", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./transparencyServiceHealth")>();
@@ -18,6 +19,9 @@ vi.mock("./AuditReplayReportPanel", () => ({
 }));
 vi.mock("./RegistryDiff", () => ({
   default: () => <div>RegistryDiffPage</div>,
+}));
+vi.mock("../../components/SorobanRpcFailoverPanel", () => ({
+  default: () => <div>SorobanRpcFailoverPanel</div>,
 }));
 vi.mock("recharts", () => ({
   ResponsiveContainer: ({ children }: { children?: React.ReactNode }) => <div>{children}</div>,
@@ -206,6 +210,76 @@ describe("TransparencyDashboard – mixed service health (#865)", () => {
     );
   });
 
+  it("renders privacy-safe diagnostics with the failed stage and remediation path", async () => {
+    const summaryBody = {
+      ...mockTransparencyData,
+      status: "degraded" as const,
+      diagnostics: [
+        buildTransparencyDiagnostic("AGGREGATION_FAILED", { stage: "aggregation" }),
+        buildTransparencyDiagnostic("STALE_LAST_KNOWN", {
+          stage: "cache",
+          affectedStages: ["aggregation", "cache"],
+        }),
+      ],
+    };
+    const base = makeFetchMock();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation((url: string) =>
+        String(url).includes("/api/transparency/summary")
+          ? Promise.resolve({ ok: true, json: async () => summaryBody })
+          : base(url),
+      ),
+    );
+
+    render(<TransparencyDashboard />);
+
+    await waitFor(() =>
+      expect(screen.getByText("Transparency data diagnostics")).toBeInTheDocument(),
+    );
+    expect(screen.getByText(/Metric aggregation/)).toBeInTheDocument();
+    expect(screen.getByText(/Cached snapshot/)).toBeInTheDocument();
+    expect(screen.getAllByText(/^Next:/).length).toBeGreaterThanOrEqual(2);
+    const diagnosticsPanel = screen.getByRole("alert", { name: "Transparency data diagnostics" });
+    expect(within(diagnosticsPanel).getByRole("button", { name: /Retry/ })).toBeInTheDocument();
+  });
+
+  it("keeps the last known-good snapshot visible when a retry fails", async () => {
+    let summaryCalls = 0;
+    const degradedBody = {
+      ...mockTransparencyData,
+      status: "degraded" as const,
+      diagnostics: [buildTransparencyDiagnostic("AGGREGATION_FAILED", { stage: "aggregation" })],
+    };
+    const base = makeFetchMock();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation((url: string) => {
+        if (String(url).includes("/api/transparency/summary")) {
+          summaryCalls += 1;
+          return summaryCalls === 1
+            ? Promise.resolve({ ok: true, json: async () => degradedBody })
+            : Promise.resolve({ ok: false, status: 503, json: async () => ({}) });
+        }
+        return base(url);
+      }),
+    );
+
+    render(<TransparencyDashboard />);
+    await waitFor(() => expect(screen.getByText("Total Revenue (30d)")).toBeInTheDocument());
+
+    // Several panels expose Retry; use the one on the summary diagnostics panel.
+    const diagnosticsPanel = screen.getByRole("alert", { name: "Transparency data diagnostics" });
+    fireEvent.click(within(diagnosticsPanel).getByRole("button", { name: /Retry/ }));
+
+    await waitFor(() =>
+      expect(screen.getByText(/Showing the last known-good snapshot/)).toBeInTheDocument(),
+    );
+    // Metrics are preserved rather than replaced by an empty error view.
+    expect(screen.getByText("Total Revenue (30d)")).toBeInTheDocument();
+    expect(screen.getByText("Deflationary Ratio")).toBeInTheDocument();
+  });
+
   it("shows smoke test failure in the health summary", async () => {
     vi.stubGlobal("fetch", makeFetchMock());
     vi.stubGlobal("localStorage", {
@@ -227,6 +301,87 @@ describe("TransparencyDashboard – mixed service health (#865)", () => {
     render(<TransparencyDashboard />);
     await waitFor(() => expect(screen.getByText(/Critical:/)).toBeInTheDocument());
     expect(screen.getByText(/Latest run: FAIL/)).toBeInTheDocument();
+  });
+
+  it("passes the server config fingerprint into the health rollup", async () => {
+    const base = makeFetchMock();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation((url: string) => {
+        const path = String(url);
+        if (path.includes("/api/transparency/summary")) {
+          return Promise.resolve({
+            ok: true,
+            json: async () => ({
+              ...mockTransparencyData,
+              status: "healthy" as const,
+              diagnostics: [],
+              configFingerprint: "cfg1:aaaaaaaaaaaaaaaa",
+              snapshotConfigFingerprint: "cfg1:aaaaaaaaaaaaaaaa",
+            }),
+          });
+        }
+        return base(url);
+      }),
+    );
+
+    vi.stubGlobal("localStorage", {
+      getItem: vi.fn((key: string) =>
+        key === "stellar-yield.smoke-results"
+          ? JSON.stringify({
+              timestamp: "2026-05-01T10:00:00.000Z",
+              frontendUrl: "https://example.com",
+              backendUrl: "https://api.example.com",
+              status: "pass",
+              checks: [{ label: "Health", url: "/health", status: "pass", httpCode: 200 }],
+            })
+          : null,
+      ),
+      setItem: vi.fn(),
+      removeItem: vi.fn(),
+    });
+
+    render(<TransparencyDashboard />);
+
+    await waitFor(() =>
+      expect(screen.getByText(/All transparency subsystems are healthy/)).toBeInTheDocument(),
+    );
+    expect(screen.queryByText(/CONFIG_SNAPSHOT_STALE/)).not.toBeInTheDocument();
+  });
+
+  it("surfaces a stale configuration diagnostic from the summary payload", async () => {
+    const base = makeFetchMock();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation((url: string) => {
+        const path = String(url);
+        if (path.includes("/api/transparency/summary")) {
+          return Promise.resolve({
+            ok: true,
+            json: async () => ({
+              ...mockTransparencyData,
+              status: "degraded" as const,
+              diagnostics: [
+                buildTransparencyDiagnostic("CONFIG_SNAPSHOT_STALE", {
+                  stage: "configuration",
+                }),
+              ],
+              configFingerprint: "cfg1:bbbbbbbbbbbbbbbb",
+              snapshotConfigFingerprint: "cfg1:aaaaaaaaaaaaaaaa",
+            }),
+          });
+        }
+        return base(url);
+      }),
+    );
+
+    render(<TransparencyDashboard />);
+
+    await waitFor(() =>
+      expect(screen.getByText("Transparency data diagnostics")).toBeInTheDocument(),
+    );
+    expect(screen.getByText(/Configuration · CONFIG_SNAPSHOT_STALE/)).toBeInTheDocument();
+    expect(screen.getByText("Total Revenue (30d)")).toBeInTheDocument();
   });
 });
 
@@ -390,5 +545,110 @@ describe("TransparencyDashboard – malformed external data hardening (#1913)", 
     });
     expect(screen.getByText(/Degraded:/)).toBeInTheDocument();
     expect(screen.queryByText(/All transparency subsystems are healthy/)).not.toBeInTheDocument();
+  });
+});
+
+describe("TransparencyDashboard – network and ledger binding (#1916)", () => {
+  const withContext = (ledger: number, network = "testnet", revenue = 372000) => ({
+    ...mockTransparencyData,
+    totalRevenueLumens: revenue,
+    context: { network, ledger, version: "1" },
+  });
+
+  function summarySequence(responses: Array<{ status?: number; body: unknown }>) {
+    const urls: string[] = [];
+    let call = 0;
+    const fetchMock = vi.fn().mockImplementation((url: string) => {
+      const path = String(url);
+      if (path.includes("/api/transparency/summary")) {
+        urls.push(path);
+        const next = responses[Math.min(call, responses.length - 1)];
+        call += 1;
+        const status = next.status ?? 200;
+        return Promise.resolve({ ok: status < 300, status, json: async () => next.body });
+      }
+      return makeFetchMock()(url);
+    });
+    return { fetchMock, urls };
+  }
+
+  it("shows the snapshot's network and ledger and sends them on refresh", async () => {
+    const { fetchMock, urls } = summarySequence([
+      { body: withContext(5000) },
+      { body: withContext(5004, "testnet", 380000) },
+    ]);
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<TransparencyDashboard />);
+    await waitFor(() => expect(screen.getByTestId("transparency-context")).toHaveTextContent("testnet · ledger 5,000"));
+    expect(urls[0]).toContain("network=testnet");
+    expect(urls[0]).not.toContain("minLedger");
+
+    fireEvent.click(screen.getByRole("button", { name: /Refresh transparency data/i }));
+    await waitFor(() => expect(screen.getByText("$380,000")).toBeInTheDocument());
+    expect(urls[1]).toContain("minLedger=5000");
+    expect(screen.getByTestId("transparency-context")).toHaveTextContent("ledger 5,004");
+  });
+
+  it("keeps the figures on screen when a refresh comes from another network", async () => {
+    const { fetchMock } = summarySequence([
+      { body: withContext(5000) },
+      { body: withContext(9000, "mainnet", 999999) },
+    ]);
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<TransparencyDashboard />);
+    await waitFor(() => expect(screen.getByText("$372,000")).toBeInTheDocument());
+
+    fireEvent.click(screen.getByRole("button", { name: /Refresh transparency data/i }));
+    await waitFor(() =>
+      expect(screen.getByTestId("transparency-refresh-notice")).toHaveTextContent(/mainnet/),
+    );
+    expect(screen.getByText("$372,000")).toBeInTheDocument();
+    expect(screen.queryByText("$999,999")).not.toBeInTheDocument();
+    expect(screen.getByTestId("transparency-context")).toHaveTextContent("ledger 5,000");
+  });
+
+  it("keeps the newer snapshot when a refresh answers from an older ledger", async () => {
+    const { fetchMock } = summarySequence([
+      { body: withContext(5000) },
+      { body: withContext(4000, "testnet", 1) },
+    ]);
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<TransparencyDashboard />);
+    await waitFor(() => expect(screen.getByText("$372,000")).toBeInTheDocument());
+
+    fireEvent.click(screen.getByRole("button", { name: /Refresh transparency data/i }));
+    await waitFor(() => expect(screen.getByTestId("transparency-refresh-notice")).toBeInTheDocument(), {
+      timeout: 3000,
+    });
+    expect(screen.getByText("$372,000")).toBeInTheDocument();
+    expect(screen.getByTestId("transparency-context")).toHaveTextContent("ledger 5,000");
+  });
+
+  it("retries while the server is behind the ledger shown, then shows the update", async () => {
+    const { fetchMock } = summarySequence([
+      { body: withContext(5000) },
+      { status: 409, body: { code: "TRANSPARENCY_LEDGER_BEHIND", error: "behind", retryable: true } },
+      { body: withContext(5001, "testnet", 390000) },
+    ]);
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<TransparencyDashboard />);
+    await waitFor(() => expect(screen.getByText("$372,000")).toBeInTheDocument());
+
+    fireEvent.click(screen.getByRole("button", { name: /Refresh transparency data/i }));
+    await waitFor(() => expect(screen.getByText("$390,000")).toBeInTheDocument(), { timeout: 3000 });
+    expect(screen.queryByTestId("transparency-refresh-notice")).not.toBeInTheDocument();
+  });
+
+  it("does not show data when the first read is for another network", async () => {
+    const { fetchMock } = summarySequence([{ body: withContext(9000, "mainnet", 999999) }]);
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<TransparencyDashboard />);
+    await waitFor(() => expect(screen.getByText("Unable to load data")).toBeInTheDocument());
+    expect(screen.queryByText("$999,999")).not.toBeInTheDocument();
   });
 });
