@@ -26,6 +26,13 @@ export interface VaultConfig {
    * contract or client configuration fingerprint drifts.
    */
   configFingerprint?: string;
+  /**
+   * Canonical network id (`testnet`, `mainnet`, `local`) this client targets.
+   * When set, it is validated against `networkPassphrase` and recorded on
+   * every prepared transaction so sign/submit can reject network
+   * transitions (#1857).
+   */
+  network?: string;
 }
 
 /**
@@ -62,6 +69,12 @@ export interface ApiConfig extends SdkEndpointConfig {}
 
 /** Options for a single ApiClient request. */
 export interface ApiRequestOptions {
+  /**
+   * Stable idempotency key for a logical operation. The client sends it as
+   * `Idempotency-Key` on every attempt, so a retry can be recognized by the
+   * server instead of applying a state-changing effect twice.
+   */
+  operationId?: string;
   /**
    * Mark a non-idempotent method (POST/PUT/PATCH/DELETE) as safe to retry.
    * GET/HEAD are always treated as idempotent.
