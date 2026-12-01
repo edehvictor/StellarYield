@@ -1,4 +1,4 @@
-import { useEffect, useState, useRef } from 'react';
+import { useEffect, useState } from 'react';
 import {
   RefreshCw,
   AlertTriangle,
@@ -10,18 +10,11 @@ import {
   TrendingUp,
   Percent,
   Download,
-  ShieldCheck,
-  Check,
 } from 'lucide-react';
 import { apiUrl } from '../../lib/api';
 import { useBackendStatus } from '../../hooks/useBackendStatus';
 import { BackendUnavailable } from '../../components/BackendUnavailable';
-import {
-  newComparisonOperationIdentity,
-  selectStrategySafely,
-  StrategyComparisonConflictError,
-  StrategyComparisonOutcomeUnknownError,
-} from '../../features/strategies/strategyComparisonConcurrencyApi';
+
 
 import {
   bpsToPercent,
@@ -67,6 +60,8 @@ export default function StrategyComparison() {
   const fetchStrategies = async () => {
     try {
       setError(null);
+      setLoading(true);
+      const res = await fetch(apiUrl('/api/yields'));
       setConflictNotice(null);
       setValidationWarning(null);
       setLoading(true);
@@ -89,22 +84,9 @@ export default function StrategyComparison() {
       // Malformed entries are skipped; nothing is computed from them.
       const strategies = yields.filter(isComparableStrategy);
 
-      // Extract comparison version if returned by server headers (optional; guards missing headers in test mocks)
-      const versionHeader =
-        (res.headers?.get?.('X-Comparison-Version') ?? null) ||
-        (res.headers?.get?.('ETag') ?? null)?.replace(/^W\//, '').replace(/^"(.*)"$/, '$1');
-      if (versionHeader) {
-        const v = Number(versionHeader);
-        if (Number.isSafeInteger(v) && v > 0) {
-          setComparisonVersion(v);
-        }
-      }
-
       setData(strategies);
       setComparisonContext(context);
     } catch (err: unknown) {
-      // Strategies already on screen stay; the refresh banner reports the
-      // failure and offers a retry.
       setError(getErrorMessage(err));
     } finally {
       setLoading(false);
@@ -186,7 +168,7 @@ export default function StrategyComparison() {
     fetchStrategies();
   }, []);
 
-  // Show backend unavailable state if backend is down and no cached data exists
+  // Show backend unavailable state if backend is down
   if (backendStatus === "unavailable" && !data.length) {
     return (
       <div className="space-y-8 animate-in fade-in slide-in-from-bottom-4 duration-700">
@@ -202,7 +184,7 @@ export default function StrategyComparison() {
     );
   }
 
-  if (error && !data.length) {
+  if (error) {
     return (
       <div className="space-y-8 animate-in fade-in slide-in-from-bottom-4 duration-700">
         <header className="mb-6">
@@ -235,8 +217,7 @@ export default function StrategyComparison() {
 
   return (
     <div className="space-y-8 animate-in fade-in slide-in-from-bottom-4 duration-700">
-      {/* Header */}
-      <header className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-white/10 pb-6">
+      <header className="flex flex-col md:flex-row md:items-end justify-between gap-4">
         <div>
           <div className="flex items-center gap-3 mb-2">
             <div className="bg-emerald-500/20 p-2.5 rounded-xl border border-emerald-500/30 shadow-lg shadow-emerald-500/20">
@@ -246,17 +227,9 @@ export default function StrategyComparison() {
               Strategy Comparison Workspace
             </h2>
           </div>
-          <div className="flex items-center gap-3 ml-[52px]">
-            <p className="text-gray-400">
-              Side-by-side analysis of risk, liquidity, and rebalancing approaches.
-            </p>
-            <span
-              data-testid="comparison-version-badge"
-              className="text-xs px-2.5 py-0.5 rounded-full bg-indigo-500/15 border border-indigo-500/30 text-indigo-300 font-mono inline-flex items-center gap-1"
-            >
-              <Layers size={11} /> Workspace v{comparisonVersion}
-            </span>
-          </div>
+          <p className="text-gray-400 ml-[52px]">
+            Side-by-side analysis of risk, liquidity, and rebalancing approaches.
+          </p>
         </div>
         <div className="flex flex-wrap gap-2">
           <button
@@ -380,30 +353,20 @@ export default function StrategyComparison() {
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 relative">
           {data.map((strategy, i) => {
             const theme = STRATEGY_THEMES[strategy.protocolName] || { bg: 'bg-white/5', text: 'text-gray-400', shadow: '' };
-            const isSelected = selectedStrategyId === strategy.protocolName;
             return (
               <div
                 key={strategy.protocolName}
                 style={{ animationDelay: `${i * 100}ms` }}
-                className={`glass-card overflow-hidden border transition-all duration-300 shadow-2xl ${
-                  isSelected ? 'border-emerald-500/50 ring-2 ring-emerald-500/20' : 'border-white/5 hover:border-white/20'
-                } ${theme.shadow}`}
+                className={`glass-card overflow-hidden border border-white/5 hover:border-white/20 transition-all duration-300 shadow-2xl ${theme.shadow}`}
               >
                 {/* Header */}
-                <div className={`p-6 bg-gradient-to-br ${theme.bg} border-b border-white/10 flex justify-between items-start`}>
-                  <div>
-                    <h3 className="text-3xl font-black text-white mb-2 tracking-tight">
-                      {strategy.protocolName}
-                    </h3>
-                    <div className="flex items-center gap-2 text-sm font-medium text-white/80 uppercase tracking-widest">
-                       <span className="flex items-center gap-1"><Activity size={14}/> Score: {strategy.riskScore}/100</span>
-                    </div>
+                <div className={`p-6 bg-gradient-to-br ${theme.bg} border-b border-white/10`}>
+                  <h3 className="text-3xl font-black text-white mb-2 tracking-tight">
+                    {strategy.protocolName}
+                  </h3>
+                  <div className="flex items-center gap-2 text-sm font-medium text-white/80 uppercase tracking-widest">
+                     <span className="flex items-center gap-1"><Activity size={14}/> Score: {strategy.riskScore}/100</span>
                   </div>
-                  {isSelected && (
-                    <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-semibold bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">
-                      <Check size={12} /> Active
-                    </span>
-                  )}
                 </div>
 
                 <div className="p-6 space-y-5 flex-1 flex flex-col">
@@ -485,20 +448,8 @@ export default function StrategyComparison() {
                   </div>
 
                   {/* Actions */}
-                  <button
-                    type="button"
-                    onClick={() => handleSelectStrategy(strategy.protocolName)}
-                    disabled={isUpdatingSelection}
-                    aria-pressed={selectedStrategyId === strategy.protocolName.toLowerCase()}
-                    className={`w-full py-3 rounded-xl transition-all font-bold tracking-wide mt-2 ${
-                      selectedStrategyId === strategy.protocolName.toLowerCase()
-                        ? 'bg-emerald-600 hover:bg-emerald-500 text-white shadow-lg shadow-emerald-600/30'
-                        : 'btn-primary hover:scale-[1.02]'
-                    }`}
-                  >
-                    {selectedStrategyId === strategy.protocolName.toLowerCase()
-                      ? '✓ Strategy Selected'
-                      : 'Select Strategy'}
+                  <button className="w-full btn-primary py-3 rounded-xl hover:scale-[1.02] transition-transform font-bold tracking-wide mt-2">
+                    Select Strategy
                   </button>
                 </div>
               </div>
