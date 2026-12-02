@@ -567,6 +567,8 @@ export interface ZapDepositParams {
   expectedAmountOut: bigint;
   /** Accept output below `expectedAmountOut` as long as it meets `minAmountOut`. */
   allowPartial: boolean;
+  /** Stable ID for retries of this quote; defaults to the quote deadline. */
+  opId?: bigint;
   /**
    * Stable `u64` operation identity from the transaction review. Reusing it on
    * a retry lets the zap contract reject an already-settled effect or resume a
@@ -603,6 +605,18 @@ export async function zapDeposit(
       StellarSdk.nativeToScVal(params.allowPartial, { type: "bool" }),
       StellarSdk.nativeToScVal(params.opId, { type: "u64" }),
       StellarSdk.nativeToScVal(params.deadlineUnixSeconds, { type: "u64" }),
+      StellarSdk.xdr.ScVal.scvMap([
+        new StellarSdk.xdr.ScMapEntry({
+          key: StellarSdk.xdr.ScVal.scvSymbol("deadline"),
+          val: StellarSdk.nativeToScVal(params.deadlineUnixSeconds, { type: "u64" }),
+        }),
+        new StellarSdk.xdr.ScMapEntry({
+          key: StellarSdk.xdr.ScVal.scvSymbol("op_id"),
+          val: StellarSdk.nativeToScVal(params.opId ?? params.deadlineUnixSeconds, {
+            type: "u64",
+          }),
+        }),
+      ]),
     ],
     onPhase,
     useFeeBump,

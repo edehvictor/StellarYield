@@ -41,6 +41,12 @@ fn mint_tokens(env: &Env, token_addr: &Address, to: &Address, amount: i128) {
     admin_client.mint(to, &amount);
 }
 
+fn settlement_state(client: &OptionsContractClient, option_id: u32) -> crate::SettlementState {
+    client
+        .get_settlement_state(&option_id, &client.get_config_fingerprint())
+        .unwrap()
+}
+
 /// Mint a standard call option with opening_time=500, expiration_time=1000.
 /// Returns (option_id, minter).
 fn mint_call_option(
@@ -386,8 +392,16 @@ fn test_storage_migration_preserves_open_and_exercised_positions() {
     env.ledger().set_timestamp(1000);
     client.exercise(&exerciser, &exercised_id, &client.get_config_fingerprint());
 
-    // A pre-migration deployment has no version marker, but live positions are
-    // already persisted under Option(id) and must remain addressable.
+    // Simulate a pre-context deployment: live positions remain under Option(id)
+    // and migration pins its network and current layout without rewriting them.
+    env.as_contract(&client.address, || {
+        env.storage()
+            .instance()
+            .remove(&crate::storage::DataKey::StorageVersion);
+        env.storage()
+            .instance()
+            .remove(&crate::storage::DataKey::NetworkId);
+    });
     assert_eq!(
         env.as_contract(&client.address, || crate::storage::read_storage_version(
             &env
@@ -400,6 +414,10 @@ fn test_storage_migration_preserves_open_and_exercised_positions() {
             &env
         )),
         crate::storage::CURRENT_STORAGE_VERSION
+    );
+    assert_eq!(
+        env.as_contract(&client.address, || crate::storage::read_network_id(&env)),
+        Some(env.ledger().network_id())
     );
 
     let (open, exercised) = env.as_contract(&client.address, || {
@@ -1236,6 +1254,197 @@ fn test_oracle_max_age_requires_initialization() {
     );
 }
 
+#[test]
+fn test_settlement_checked_subtraction_preserves_state_on_inconsistent_exercised_amount() {
+    let (env, client, _, _, underlying, quote) = setup_env();
+    let (option_id, minter) = mint_call_option(&env, &client, &underlying, &quote);
+    let exerciser = Address::generate(&env);
+    let token = soroban_sdk::token::Client::new(&env, &underlying);
+
+    env.as_contract(&client.address, || {
+        crate::storage::write_exercised_amount(&env, option_id, 10_000_001);
+    });
+
+    env.ledger().set_timestamp(750);
+    assert_eq!(
+        client.try_exercise(&exerciser, &option_id, &client.get_config_fingerprint()),
+        Err(Ok(crate::OptionsError::MathOverflow))
+    );
+    assert_eq!(
+        client.try_exercise_partial(&exerciser, &option_id, &1, &client.get_config_fingerprint()),
+        Err(Ok(crate::OptionsError::MathOverflow))
+    );
+    assert_eq!(
+        client.try_cancel(&minter, &option_id),
+        Err(Ok(crate::OptionsError::MathOverflow))
+    );
+
+    assert_eq!(token.balance(&minter), 10_000_000);
+    assert_eq!(token.balance(&client.address), 10_000_000);
+    assert_eq!(token.balance(&exerciser), 0);
+    assert_eq!(
+        client.get_reserved_collateral(&minter, &underlying),
+        10_000_000
+    );
+
+    env.ledger().set_timestamp(1001);
+    assert_eq!(
+        client.try_expire(&option_id),
+        Err(Ok(crate::OptionsError::MathOverflow))
+    );
+
+    let (exercised, option, cancelled) = env.as_contract(&client.address, || {
+        (
+            crate::storage::read_exercised_amount(&env, option_id),
+            crate::storage::read_option(&env, option_id),
+            crate::storage::read_cancelled(&env, option_id),
+        )
+    });
+    assert_eq!(exercised, 10_000_001);
+    assert!(!option.exercised);
+    assert!(!option.expired);
+    assert!(!cancelled);
+    assert_eq!(token.balance(&client.address), 10_000_000);
+}
+
+#[test]
+fn test_mint_rejects_non_positive_strike_before_escrow() {
+    let (env, client, _, _, underlying, quote) = setup_env();
+    let minter = Address::generate(&env);
+    mint_tokens(&env, &underlying, &minter, 20_000_000);
+    let token = soroban_sdk::token::Client::new(&env, &underlying);
+
+    for strike in [0i128, -1, i128::MIN] {
+        assert_eq!(
+            client.try_mint(
+                &minter,
+                &OptionType::Call,
+                &underlying,
+                &quote,
+                &strike,
+                &500u64,
+                &1000u64,
+                &10_000_000i128,
+            ),
+            Err(Ok(crate::OptionsError::InvalidStrike))
+        );
+    }
+
+    assert_eq!(token.balance(&minter), 20_000_000);
+    assert_eq!(token.balance(&client.address), 0);
+    let counter = env.as_contract(&client.address, || {
+        crate::storage::read_option_counter(&env)
+    });
+    assert_eq!(counter, 0);
+
+    let option_id = client.mint(
+        &minter,
+        &OptionType::Call,
+        &underlying,
+        &quote,
+        &1i128,
+        &500u64,
+        &1000u64,
+        &10_000_000i128,
+    );
+    assert_eq!(option_id, 1);
+}
+
+#[test]
+fn test_mint_rejects_option_counter_exhaustion_before_escrow() {
+    let (env, client, _, _, underlying, quote) = setup_env();
+    let minter = Address::generate(&env);
+    mint_tokens(&env, &underlying, &minter, 20_000_000);
+    let token = soroban_sdk::token::Client::new(&env, &underlying);
+
+    env.as_contract(&client.address, || {
+        crate::storage::write_option_counter(&env, u32::MAX);
+    });
+
+    assert_eq!(
+        client.try_mint(
+            &minter,
+            &OptionType::Call,
+            &underlying,
+            &quote,
+            &100_000_000i128,
+            &500u64,
+            &1000u64,
+            &10_000_000i128,
+        ),
+        Err(Ok(crate::OptionsError::MathOverflow))
+    );
+
+    assert_eq!(token.balance(&minter), 20_000_000);
+    assert_eq!(token.balance(&client.address), 0);
+    assert_eq!(client.get_reserved_collateral(&minter, &underlying), 0);
+    let counter = env.as_contract(&client.address, || {
+        crate::storage::read_option_counter(&env)
+    });
+    assert_eq!(counter, u32::MAX);
+}
+
+#[test]
+fn test_near_limit_exercise_amounts_fail_cleanly_and_retry_settles() {
+    let (env, client, _, _, underlying, quote) = setup_env();
+    let (option_id, minter) = mint_call_option(&env, &client, &underlying, &quote);
+    let exerciser = Address::generate(&env);
+    let token = soroban_sdk::token::Client::new(&env, &underlying);
+    let fingerprint = client.get_config_fingerprint();
+
+    env.ledger().set_timestamp(750);
+    assert_eq!(
+        client.try_exercise_partial(&exerciser, &option_id, &i128::MIN, &fingerprint),
+        Err(Ok(crate::OptionsError::ZeroAmount))
+    );
+    assert_eq!(
+        client.try_exercise_partial(&exerciser, &option_id, &i128::MAX, &fingerprint),
+        Err(Ok(crate::OptionsError::ExceedsCollateral))
+    );
+    assert_eq!(
+        client.try_exercise_partial(&exerciser, &option_id, &10_000_001, &fingerprint),
+        Err(Ok(crate::OptionsError::ExceedsCollateral))
+    );
+
+    assert_eq!(token.balance(&exerciser), 0);
+    assert_eq!(token.balance(&client.address), 10_000_000);
+    assert_eq!(
+        client.get_reserved_collateral(&minter, &underlying),
+        10_000_000
+    );
+
+    client.exercise_partial(&exerciser, &option_id, &1, &fingerprint);
+    assert_eq!(
+        client.try_exercise_partial(&exerciser, &option_id, &10_000_000, &fingerprint),
+        Err(Ok(crate::OptionsError::ExceedsCollateral))
+    );
+    client.exercise(&exerciser, &option_id, &fingerprint);
+
+    assert_eq!(token.balance(&exerciser), 10_000_000);
+    assert_eq!(token.balance(&minter), 10_000_000);
+    assert_eq!(token.balance(&client.address), 0);
+    assert_eq!(client.get_reserved_collateral(&minter, &underlying), 0);
+}
+
+#[test]
+fn test_collateral_health_clamps_inconsistent_exercised_amount() {
+    let (env, client, _, _, underlying, quote) = setup_env();
+    let (option_id, minter) = mint_call_option(&env, &client, &underlying, &quote);
+
+    env.as_contract(&client.address, || {
+        crate::storage::write_exercised_amount(&env, option_id, i128::MAX);
+    });
+
+    let health = client.get_option_collateral_health(&option_id);
+    assert_eq!(health.remaining_obligation, 0);
+    assert_eq!(health.reserved, 0);
+    assert!(health.active);
+    assert_eq!(
+        client.get_reserved_collateral(&minter, &underlying),
+        10_000_000
+    );
+}
+
 // ── Property tests: payout conservation ──────────────────────────────────
 
 mod payout_conservation {
@@ -1777,10 +1986,15 @@ mod settlement_config_fingerprint {
     fn fingerprint_matches_the_configuration_snapshot() {
         let (env, client, admin, oracle, _, _) = setup_env();
         let snapshot = client.get_config_snapshot();
+        assert_eq!(snapshot.network_id, env.ledger().network_id());
+        assert_eq!(snapshot.contract, client.address);
         assert_eq!(snapshot.admin, admin);
         assert_eq!(snapshot.oracle, oracle);
         assert_eq!(snapshot.oracle_max_age, None);
-        assert_eq!(snapshot.storage_version, 0);
+        assert_eq!(
+            snapshot.storage_version,
+            crate::storage::CURRENT_STORAGE_VERSION
+        );
 
         // Any configuration change produces a different fingerprint; reverting
         // the change restores it, so the fingerprint is a pure function of the
@@ -1795,8 +2009,11 @@ mod settlement_config_fingerprint {
         assert_eq!(client.get_config_fingerprint(), initial);
 
         client.migrate();
-        assert_eq!(client.get_config_snapshot().storage_version, 1);
-        assert_ne!(client.get_config_fingerprint(), initial);
+        assert_eq!(
+            client.get_config_snapshot().storage_version,
+            crate::storage::CURRENT_STORAGE_VERSION
+        );
+        assert_eq!(client.get_config_fingerprint(), initial);
         let _ = env;
     }
 
@@ -1873,6 +2090,12 @@ mod settlement_config_fingerprint {
         let token = soroban_sdk::token::Client::new(&env, &underlying);
 
         let captured = client.get_config_fingerprint();
+        // Model an approved context migration between preparation and execution.
+        env.as_contract(&client.address, || {
+            env.storage()
+                .instance()
+                .set(&crate::storage::DataKey::StorageVersion, &1_u32);
+        });
         client.migrate();
 
         env.ledger().set_timestamp(750);
@@ -1898,6 +2121,46 @@ mod settlement_config_fingerprint {
         assert_eq!(
             client.get_reserved_collateral(&minter, &underlying),
             6_000_000
+        );
+    }
+
+    #[test]
+    fn network_mismatch_rejects_reads_and_settlement_then_retry_is_safe() {
+        let (env, client, _, _, underlying, quote) = setup_env();
+        let (option_id, minter) = mint_call_option(&env, &client, &underlying, &quote);
+        let exerciser = Address::generate(&env);
+        let token = soroban_sdk::token::Client::new(&env, &underlying);
+        let fingerprint = client.get_config_fingerprint();
+        let original_network = env.ledger().network_id();
+
+        env.ledger().set_network_id([7; 32]);
+        assert_eq!(
+            client.try_get_config_fingerprint(),
+            Err(Ok(crate::OptionsError::WrongNetwork))
+        );
+        assert_eq!(
+            client.try_get_settlement_state(&option_id, &fingerprint),
+            Err(Ok(crate::OptionsError::WrongNetwork))
+        );
+        env.ledger().set_timestamp(750);
+        assert_eq!(
+            client.try_exercise(&exerciser, &option_id, &fingerprint),
+            Err(Ok(crate::OptionsError::WrongNetwork))
+        );
+
+        assert_eq!(token.balance(&exerciser), 0);
+        assert_eq!(token.balance(&client.address), 10_000_000);
+        assert_eq!(
+            client.get_reserved_collateral(&minter, &underlying),
+            10_000_000
+        );
+
+        env.ledger().set_network_id(original_network.to_array());
+        client.exercise(&exerciser, &option_id, &fingerprint);
+        assert_eq!(token.balance(&exerciser), 10_000_000);
+        assert_eq!(
+            settlement_state(&client, option_id).status,
+            crate::SettlementStatus::Exercised
         );
     }
 
@@ -1942,7 +2205,7 @@ mod settlement_retry {
 
     /// Simulates a failing token leg by draining the contract's escrow so the
     /// next payout transfer cannot succeed. Returns the amount drained.
-    fn drain_escrow(
+    pub fn drain_escrow(
         env: &Env,
         client: &OptionsContractClient,
         asset: &Address,
@@ -1956,7 +2219,7 @@ mod settlement_retry {
         balance
     }
 
-    fn restore_escrow(
+    pub fn restore_escrow(
         env: &Env,
         client: &OptionsContractClient,
         asset: &Address,
@@ -1973,7 +2236,7 @@ mod settlement_retry {
         let exerciser = Address::generate(&env);
 
         assert_eq!(
-            client.get_settlement_state(&option_id),
+            settlement_state(&client, option_id),
             SettlementState {
                 status: SettlementStatus::Open,
                 exercised_amount: 0,
@@ -1989,7 +2252,7 @@ mod settlement_retry {
             &client.get_config_fingerprint(),
         );
         assert_eq!(
-            client.get_settlement_state(&option_id),
+            settlement_state(&client, option_id),
             SettlementState {
                 status: SettlementStatus::PartiallyExercised,
                 exercised_amount: 4_000_000,
@@ -1999,7 +2262,7 @@ mod settlement_retry {
 
         client.exercise(&exerciser, &option_id, &client.get_config_fingerprint());
         assert_eq!(
-            client.get_settlement_state(&option_id),
+            settlement_state(&client, option_id),
             SettlementState {
                 status: SettlementStatus::Exercised,
                 exercised_amount: 10_000_000,
@@ -2016,13 +2279,13 @@ mod settlement_retry {
 
         client.cancel(&minter, &cancelled);
         assert_eq!(
-            client.get_settlement_state(&cancelled).status,
+            settlement_state(&client, cancelled).status,
             SettlementStatus::Cancelled
         );
 
         env.ledger().set_timestamp(1001);
         client.expire(&expiring);
-        let state = client.get_settlement_state(&expiring);
+        let state = settlement_state(&client, expiring);
         assert_eq!(state.status, SettlementStatus::Expired);
         assert_eq!(state.remaining_amount, 0);
     }
@@ -2037,7 +2300,7 @@ mod settlement_retry {
 
         env.ledger().set_timestamp(750);
         let drained = drain_escrow(&env, &client, &underlying, &sink);
-        let before = client.get_settlement_state(&option_id);
+        let before = settlement_state(&client, option_id);
 
         assert!(client
             .try_exercise_partial(
@@ -2049,7 +2312,7 @@ mod settlement_retry {
             .is_err());
 
         // Nothing moved, no progress recorded, reserve intact.
-        assert_eq!(client.get_settlement_state(&option_id), before);
+        assert_eq!(settlement_state(&client, option_id), before);
         assert_eq!(token_u.balance(&exerciser), 0);
         assert_eq!(
             client.get_reserved_collateral(&minter, &underlying),
@@ -2066,7 +2329,7 @@ mod settlement_retry {
         );
         assert_eq!(token_u.balance(&exerciser), 4_000_000);
         assert_eq!(
-            client.get_settlement_state(&option_id).exercised_amount,
+            settlement_state(&client, option_id).exercised_amount,
             4_000_000
         );
         assert_eq!(
@@ -2088,14 +2351,14 @@ mod settlement_retry {
             .try_exercise(&exerciser, &option_id, &client.get_config_fingerprint())
             .is_err());
         assert_eq!(
-            client.get_settlement_state(&option_id).status,
+            settlement_state(&client, option_id).status,
             SettlementStatus::Open
         );
 
         restore_escrow(&env, &client, &underlying, &sink, drained);
         client.exercise(&exerciser, &option_id, &client.get_config_fingerprint());
         assert_eq!(
-            client.get_settlement_state(&option_id).status,
+            settlement_state(&client, option_id).status,
             SettlementStatus::Exercised
         );
     }
@@ -2113,7 +2376,7 @@ mod settlement_retry {
 
         // Not marked expired, reserve not released, minter not paid.
         assert_eq!(
-            client.get_settlement_state(&option_id).status,
+            settlement_state(&client, option_id).status,
             SettlementStatus::Open
         );
         assert_eq!(
@@ -2142,7 +2405,7 @@ mod settlement_retry {
         let drained = drain_escrow(&env, &client, &underlying, &sink);
         assert!(client.try_cancel(&minter, &option_id).is_err());
         assert_eq!(
-            client.get_settlement_state(&option_id).status,
+            settlement_state(&client, option_id).status,
             SettlementStatus::Open
         );
         assert_eq!(
@@ -2186,7 +2449,7 @@ mod settlement_retry {
             Err(Ok(OptionsError::ZeroAmount))
         );
 
-        assert_eq!(client.get_settlement_state(&option_id).exercised_amount, 0);
+        assert_eq!(settlement_state(&client, option_id).exercised_amount, 0);
         assert_eq!(token_u.balance(&client.address), 10_000_000);
         assert_eq!(
             client.get_reserved_collateral(&minter, &underlying),
@@ -2226,7 +2489,7 @@ mod settlement_retry {
 
         assert_eq!(token_u.balance(&exerciser), 4_000_000);
         assert_eq!(
-            client.get_settlement_state(&option_id).exercised_amount,
+            settlement_state(&client, option_id).exercised_amount,
             4_000_000
         );
         assert_eq!(
@@ -2244,7 +2507,7 @@ mod settlement_retry {
             &client.get_config_fingerprint(),
         );
         assert_eq!(
-            client.get_settlement_state(&option_id).status,
+            settlement_state(&client, option_id).status,
             SettlementStatus::Exercised
         );
         assert_eq!(token_u.balance(&exerciser), 10_000_000);
@@ -2311,5 +2574,547 @@ mod settlement_retry {
             ),
             Err(Ok(OptionsError::AlreadyCancelled))
         );
+    }
+}
+
+// ── Settlement diagnostics (#1751) ────────────────────────────────────────
+//
+// Privacy-safe diagnostics map a settlement error to the stage that failed
+// and a remediation path, without leaking addresses, amounts, or asset ids.
+// These tests verify:
+//   * normal operation produces the expected settlement state
+//   * failure at each stage preserves state and balances
+//   * safe retry after a failure succeeds with no double-payment
+//   * diagnostics correctly identify the stage and contain no private data
+
+mod settlement_diagnostics {
+    extern crate std;
+    use std::string::ToString;
+
+    use super::*;
+    use crate::{OptionsError, SettlementStage, SettlementStatus};
+    use soroban_sdk::token;
+
+    // ── Normal operation ──────────────────────────────────────────────────
+
+    #[test]
+    fn diagnostic_for_normal_full_exercise() {
+        let (env, client, _, _, underlying, quote) = setup_env();
+        let (option_id, _) = mint_call_option(&env, &client, &underlying, &quote);
+        let exerciser = Address::generate(&env);
+
+        env.ledger().set_timestamp(750);
+        client.exercise(&exerciser, &option_id, &client.get_config_fingerprint());
+
+        // After a successful full exercise, state is Exercised.
+        let state = client.get_settlement_state(&option_id);
+        assert_eq!(state.status, SettlementStatus::Exercised);
+        assert_eq!(state.exercised_amount, 10_000_000);
+        assert_eq!(state.remaining_amount, 0);
+    }
+
+    #[test]
+    fn diagnostic_for_normal_partial_then_expire() {
+        let (env, client, _, _, underlying, quote) = setup_env();
+        let (option_id, minter) = mint_call_option(&env, &client, &underlying, &quote);
+        let exerciser = Address::generate(&env);
+        let token_u = token::Client::new(&env, &underlying);
+
+        env.ledger().set_timestamp(750);
+        client.exercise_partial(
+            &exerciser,
+            &option_id,
+            &4_000_000,
+            &client.get_config_fingerprint(),
+        );
+
+        let state = client.get_settlement_state(&option_id);
+        assert_eq!(state.status, SettlementStatus::PartiallyExercised);
+        assert_eq!(state.exercised_amount, 4_000_000);
+        assert_eq!(state.remaining_amount, 6_000_000);
+
+        env.ledger().set_timestamp(1001);
+        client.expire(&option_id);
+        assert_eq!(token_u.balance(&minter), 16_000_000);
+        let state = client.get_settlement_state(&option_id);
+        assert_eq!(state.status, SettlementStatus::Expired);
+    }
+
+    // ── Failure diagnostics: each stage ───────────────────────────────────
+
+    #[test]
+    fn diagnostic_identifies_stale_config_stage() {
+        let (env, client, admin, _, underlying, quote) = setup_env();
+        let (option_id, _) = mint_call_option(&env, &client, &underlying, &quote);
+        let exerciser = Address::generate(&env);
+
+        env.ledger().set_timestamp(750);
+        let stale_fp = client.get_config_fingerprint();
+
+        // Change config to invalidate the fingerprint.
+        client.set_oracle_max_age(&60);
+
+        let result = client.try_exercise(&exerciser, &option_id, &stale_fp);
+        assert_eq!(result, Err(Ok(OptionsError::StaleConfig)));
+
+        let diag = client.get_settlement_diagnostic(&option_id, &OptionsError::StaleConfig);
+        assert_eq!(diag.option_id, option_id);
+        assert_eq!(diag.stage, SettlementStage::ConfigValidation);
+        assert_eq!(diag.error_code, OptionsError::StaleConfig as u32);
+        // Remediation must mention refreshing the fingerprint.
+        assert!(diag.remediation.to_string().contains("fingerprint"));
+        // Must not contain any addresses.
+        let remediation = diag.remediation.to_string();
+        assert!(!remediation.contains(&std::format!("{:?}", admin)));
+        assert!(!remediation.contains(&std::format!("{:?}", exerciser)));
+
+        // State and balances preserved.
+        assert_eq!(
+            client.get_settlement_state(&option_id).status,
+            SettlementStatus::Open
+        );
+    }
+
+    #[test]
+    fn diagnostic_identifies_status_check_stage() {
+        let (env, client, _, _, underlying, quote) = setup_env();
+        let (option_id, _) = mint_call_option(&env, &client, &underlying, &quote);
+        let exerciser = Address::generate(&env);
+
+        env.ledger().set_timestamp(750);
+        client.exercise(&exerciser, &option_id, &client.get_config_fingerprint());
+
+        // Second exercise should fail with AlreadyExercised.
+        let result = client.try_exercise(&exerciser, &option_id, &client.get_config_fingerprint());
+        assert_eq!(result, Err(Ok(OptionsError::AlreadyExercised)));
+
+        let diag = client.get_settlement_diagnostic(&option_id, &OptionsError::AlreadyExercised);
+        assert_eq!(diag.stage, SettlementStage::StatusCheck);
+        assert_eq!(diag.error_code, OptionsError::AlreadyExercised as u32);
+    }
+
+    #[test]
+    fn diagnostic_identifies_concurrency_check_stage() {
+        let (env, client, _, _, underlying, quote) = setup_env();
+        let (option_id, _) = mint_call_option(&env, &client, &underlying, &quote);
+        let exerciser = Address::generate(&env);
+
+        env.ledger().set_timestamp(750);
+        // Use a stale sequence (0 when the real one is 1).
+        let result = client.try_exercise_partial_with_sequence(
+            &exerciser,
+            &option_id,
+            &4_000_000,
+            &999, // wrong sequence
+            &client.get_config_fingerprint(),
+        );
+        assert_eq!(result, Err(Ok(OptionsError::ConcurrentModification)));
+
+        let diag =
+            client.get_settlement_diagnostic(&option_id, &OptionsError::ConcurrentModification);
+        assert_eq!(diag.stage, SettlementStage::ConcurrencyCheck);
+        assert_eq!(diag.error_code, OptionsError::ConcurrentModification as u32);
+        assert!(diag.remediation.to_string().contains("sequence"));
+    }
+
+    #[test]
+    fn diagnostic_identifies_time_window_stage() {
+        let (env, client, _, _, underlying, quote) = setup_env();
+        let (option_id, _) = mint_call_option(&env, &client, &underlying, &quote);
+        let exerciser = Address::generate(&env);
+
+        // Ledger is at 0 — before opening_time of 500.
+        let result = client.try_exercise(&exerciser, &option_id, &client.get_config_fingerprint());
+        assert_eq!(result, Err(Ok(OptionsError::TooEarly)));
+
+        let diag = client.get_settlement_diagnostic(&option_id, &OptionsError::TooEarly);
+        assert_eq!(diag.stage, SettlementStage::TimeWindowCheck);
+        assert_eq!(diag.error_code, OptionsError::TooEarly as u32);
+        assert!(diag.remediation.to_string().contains("opening_time"));
+    }
+
+    #[test]
+    fn diagnostic_identifies_amount_validation_stage() {
+        let (env, client, _, _, underlying, quote) = setup_env();
+        let (option_id, _) = mint_call_option(&env, &client, &underlying, &quote);
+        let exerciser = Address::generate(&env);
+
+        env.ledger().set_timestamp(750);
+        let result = client.try_exercise_partial(
+            &exerciser,
+            &option_id,
+            &10_000_001, // exceeds collateral
+            &client.get_config_fingerprint(),
+        );
+        assert_eq!(result, Err(Ok(OptionsError::ExceedsCollateral)));
+
+        let diag = client.get_settlement_diagnostic(&option_id, &OptionsError::ExceedsCollateral);
+        assert_eq!(diag.stage, SettlementStage::AmountValidation);
+        assert_eq!(diag.error_code, OptionsError::ExceedsCollateral as u32);
+        assert!(diag.remediation.to_string().contains("remaining"));
+    }
+
+    #[test]
+    fn diagnostic_identifies_settlement_state_changed() {
+        let (env, client, _, _, underlying, quote) = setup_env();
+        let (option_id, _) = mint_call_option(&env, &client, &underlying, &quote);
+        let exerciser = Address::generate(&env);
+
+        env.ledger().set_timestamp(750);
+        // First exercise succeeds.
+        client.exercise_partial_checked(
+            &exerciser,
+            &option_id,
+            &4_000_000,
+            &0, // expected_exercised = 0
+            &1,
+            &client.get_config_fingerprint(),
+        );
+
+        // Retry with stale expected_exercised = 0 should fail.
+        let result = client.try_exercise_partial_checked(
+            &exerciser,
+            &option_id,
+            &4_000_000,
+            &0, // stale
+            &2,
+            &client.get_config_fingerprint(),
+        );
+        assert_eq!(result, Err(Ok(OptionsError::SettlementStateChanged)));
+
+        let diag =
+            client.get_settlement_diagnostic(&option_id, &OptionsError::SettlementStateChanged);
+        assert_eq!(diag.stage, SettlementStage::ConcurrencyCheck);
+        assert_eq!(diag.error_code, OptionsError::SettlementStateChanged as u32);
+        assert!(diag.remediation.to_string().contains("exercised_amount"));
+    }
+
+    // ── State preservation on failure ─────────────────────────────────────
+
+    #[test]
+    fn validation_failure_preserves_state_and_balances() {
+        let (env, client, _, _, underlying, quote) = setup_env();
+        let (option_id, minter) = mint_call_option(&env, &client, &underlying, &quote);
+        let exerciser = Address::generate(&env);
+        let token_u = token::Client::new(&env, &underlying);
+
+        env.ledger().set_timestamp(750);
+        let escrow_before = token_u.balance(&client.address);
+        let exerciser_before = token_u.balance(&exerciser);
+        let reserve_before = client.get_reserved_collateral(&minter, &underlying);
+        let state_before = client.get_settlement_state(&option_id);
+
+        // Trigger ExceedsCollateral.
+        assert_eq!(
+            client.try_exercise_partial(
+                &exerciser,
+                &option_id,
+                &10_000_001,
+                &client.get_config_fingerprint()
+            ),
+            Err(Ok(OptionsError::ExceedsCollateral))
+        );
+
+        // Trigger ZeroAmount.
+        assert_eq!(
+            client.try_exercise_partial(
+                &exerciser,
+                &option_id,
+                &0,
+                &client.get_config_fingerprint()
+            ),
+            Err(Ok(OptionsError::ZeroAmount))
+        );
+
+        // Nothing moved.
+        assert_eq!(token_u.balance(&client.address), escrow_before);
+        assert_eq!(token_u.balance(&exerciser), exerciser_before);
+        assert_eq!(
+            client.get_reserved_collateral(&minter, &underlying),
+            reserve_before
+        );
+        assert_eq!(client.get_settlement_state(&option_id), state_before);
+    }
+
+    #[test]
+    fn stale_config_failure_preserves_state_and_balances() {
+        let (env, client, _, _, underlying, quote) = setup_env();
+        let (option_id, minter) = mint_call_option(&env, &client, &underlying, &quote);
+        let exerciser = Address::generate(&env);
+        let token_u = token::Client::new(&env, &underlying);
+
+        env.ledger().set_timestamp(750);
+        let stale_fp = client.get_config_fingerprint();
+        client.set_oracle_max_age(&60);
+
+        let escrow_before = token_u.balance(&client.address);
+        let reserve_before = client.get_reserved_collateral(&minter, &underlying);
+        let state_before = client.get_settlement_state(&option_id);
+
+        assert_eq!(
+            client.try_exercise(&exerciser, &option_id, &stale_fp),
+            Err(Ok(OptionsError::StaleConfig))
+        );
+
+        assert_eq!(token_u.balance(&client.address), escrow_before);
+        assert_eq!(
+            client.get_reserved_collateral(&minter, &underlying),
+            reserve_before
+        );
+        assert_eq!(client.get_settlement_state(&option_id), state_before);
+    }
+
+    // ── Safe retry after failure ──────────────────────────────────────────
+
+    #[test]
+    fn safe_retry_after_stale_config_succeeds() {
+        let (env, client, _, _, underlying, quote) = setup_env();
+        let (option_id, _) = mint_call_option(&env, &client, &underlying, &quote);
+        let exerciser = Address::generate(&env);
+        let token_u = token::Client::new(&env, &underlying);
+
+        env.ledger().set_timestamp(750);
+        let stale_fp = client.get_config_fingerprint();
+        client.set_oracle_max_age(&60);
+
+        // Fails with stale config.
+        assert_eq!(
+            client.try_exercise(&exerciser, &option_id, &stale_fp),
+            Err(Ok(OptionsError::StaleConfig))
+        );
+        assert_eq!(token_u.balance(&exerciser), 0);
+
+        // Refresh and retry — succeeds.
+        let fresh_fp = client.get_config_fingerprint();
+        client.exercise(&exerciser, &option_id, &fresh_fp);
+        assert_eq!(token_u.balance(&exerciser), 10_000_000);
+        assert_eq!(
+            client.get_settlement_state(&option_id).status,
+            SettlementStatus::Exercised
+        );
+    }
+
+    #[test]
+    fn safe_retry_after_concurrent_modification_succeeds() {
+        let (env, client, _, _, underlying, quote) = setup_env();
+        let (option_id, _) = mint_call_option(&env, &client, &underlying, &quote);
+        let exerciser = Address::generate(&env);
+        let token_u = token::Client::new(&env, &underlying);
+
+        env.ledger().set_timestamp(750);
+
+        // First partial exercise succeeds, advancing sequence to 2.
+        client.exercise_partial_with_sequence(
+            &exerciser,
+            &option_id,
+            &4_000_000,
+            &1,
+            &client.get_config_fingerprint(),
+        );
+        let balance_after_first = token_u.balance(&exerciser);
+        assert_eq!(balance_after_first, 4_000_000);
+
+        // Retry with stale sequence 1 — fails, nothing moves.
+        assert_eq!(
+            client.try_exercise_partial_with_sequence(
+                &exerciser,
+                &option_id,
+                &3_000_000,
+                &1, // stale
+                &client.get_config_fingerprint()
+            ),
+            Err(Ok(OptionsError::ConcurrentModification))
+        );
+        assert_eq!(token_u.balance(&exerciser), balance_after_first);
+
+        // Retry with correct sequence 2 — succeeds.
+        client.exercise_partial_with_sequence(
+            &exerciser,
+            &option_id,
+            &3_000_000,
+            &2,
+            &client.get_config_fingerprint(),
+        );
+        assert_eq!(token_u.balance(&exerciser), balance_after_first + 3_000_000);
+        assert_eq!(
+            client.get_settlement_state(&option_id).exercised_amount,
+            7_000_000
+        );
+    }
+
+    #[test]
+    fn safe_retry_checked_exercise_prevents_double_payment() {
+        let (env, client, _, _, underlying, quote) = setup_env();
+        let (option_id, _) = mint_call_option(&env, &client, &underlying, &quote);
+        let exerciser = Address::generate(&env);
+        let token_u = token::Client::new(&env, &underlying);
+
+        env.ledger().set_timestamp(750);
+
+        // First exercise succeeds (exercised goes from 0 to 4M).
+        client.exercise_partial_checked(
+            &exerciser,
+            &option_id,
+            &4_000_000,
+            &0,
+            &1,
+            &client.get_config_fingerprint(),
+        );
+        assert_eq!(token_u.balance(&exerciser), 4_000_000);
+
+        // Blind retry with same expected_exercised=0 — refused.
+        assert_eq!(
+            client.try_exercise_partial_checked(
+                &exerciser,
+                &option_id,
+                &4_000_000,
+                &0, // stale expected_exercised
+                &2,
+                &client.get_config_fingerprint()
+            ),
+            Err(Ok(OptionsError::SettlementStateChanged))
+        );
+        assert_eq!(token_u.balance(&exerciser), 4_000_000);
+
+        // Read actual state and resume correctly.
+        let state = client.get_settlement_state(&option_id);
+        assert_eq!(state.exercised_amount, 4_000_000);
+
+        client.exercise_partial_checked(
+            &exerciser,
+            &option_id,
+            &6_000_000,
+            &4_000_000, // correct expected_exercised
+            &2,
+            &client.get_config_fingerprint(),
+        );
+        assert_eq!(token_u.balance(&exerciser), 10_000_000);
+        assert_eq!(
+            client.get_settlement_state(&option_id).status,
+            SettlementStatus::Exercised
+        );
+    }
+
+    #[test]
+    fn safe_retry_after_transfer_failure_preserves_state() {
+        let (env, client, _, _, underlying, quote) = setup_env();
+        let (option_id, minter) = mint_call_option(&env, &client, &underlying, &quote);
+        let exerciser = Address::generate(&env);
+        let sink = Address::generate(&env);
+        let token_u = token::Client::new(&env, &underlying);
+
+        env.ledger().set_timestamp(750);
+
+        // Drain escrow so the transfer leg fails.
+        let drained = super::settlement_retry::drain_escrow(&env, &client, &underlying, &sink);
+        assert!(client
+            .try_exercise_partial(
+                &exerciser,
+                &option_id,
+                &4_000_000,
+                &client.get_config_fingerprint()
+            )
+            .is_err());
+
+        // State is fully preserved — nothing moved.
+        assert_eq!(client.get_settlement_state(&option_id).exercised_amount, 0);
+        assert_eq!(token_u.balance(&exerciser), 0);
+        assert_eq!(
+            client.get_reserved_collateral(&minter, &underlying),
+            10_000_000
+        );
+
+        // Restore escrow and retry — succeeds.
+        super::settlement_retry::restore_escrow(&env, &client, &underlying, &sink, drained);
+        client.exercise_partial(
+            &exerciser,
+            &option_id,
+            &4_000_000,
+            &client.get_config_fingerprint(),
+        );
+        assert_eq!(token_u.balance(&exerciser), 4_000_000);
+        assert_eq!(
+            client.get_settlement_state(&option_id).exercised_amount,
+            4_000_000
+        );
+    }
+
+    // ── Diagnostic privacy safety ─────────────────────────────────────────
+
+    #[test]
+    fn diagnostic_contains_no_addresses_or_amounts() {
+        let (env, client, admin, _, underlying, quote) = setup_env();
+        let (option_id, minter) = mint_call_option(&env, &client, &underlying, &quote);
+        let exerciser = Address::generate(&env);
+
+        env.ledger().set_timestamp(750);
+        let stale_fp = client.get_config_fingerprint();
+        client.set_oracle_max_age(&60);
+        assert_eq!(
+            client.try_exercise(&exerciser, &option_id, &stale_fp),
+            Err(Ok(OptionsError::StaleConfig))
+        );
+
+        let diag = client.get_settlement_diagnostic(&option_id, &OptionsError::StaleConfig);
+        let remediation = diag.remediation.to_string();
+
+        // No private data leaked in the remediation text.
+        assert!(!remediation.contains(&std::format!("{:?}", admin)));
+        assert!(!remediation.contains(&std::format!("{:?}", minter)));
+        assert!(!remediation.contains(&std::format!("{:?}", exerciser)));
+        assert!(!remediation.contains(&std::format!("{:?}", underlying)));
+        assert!(!remediation.contains(&std::format!("{:?}", quote)));
+        // No amounts.
+        assert!(!remediation.contains("10_000_000"));
+        assert!(!remediation.contains("4_000_000"));
+    }
+
+    #[test]
+    fn diagnostic_for_all_settlement_errors() {
+        let (env, client, _, _, underlying, quote) = setup_env();
+        let (option_id, _) = mint_call_option(&env, &client, &underlying, &quote);
+
+        // Verify diagnostics for a representative error from each stage.
+        let cases = [
+            (OptionsError::StaleConfig, SettlementStage::ConfigValidation),
+            (OptionsError::AlreadyExercised, SettlementStage::StatusCheck),
+            (OptionsError::AlreadyCancelled, SettlementStage::StatusCheck),
+            (
+                OptionsError::ConcurrentModification,
+                SettlementStage::ConcurrencyCheck,
+            ),
+            (
+                OptionsError::SettlementStateChanged,
+                SettlementStage::ConcurrencyCheck,
+            ),
+            (
+                OptionsError::ReentrantSettlement,
+                SettlementStage::ConcurrencyCheck,
+            ),
+            (OptionsError::TooEarly, SettlementStage::TimeWindowCheck),
+            (
+                OptionsError::ExerciseWindowClosed,
+                SettlementStage::TimeWindowCheck,
+            ),
+            (OptionsError::NotExpired, SettlementStage::TimeWindowCheck),
+            (OptionsError::ZeroAmount, SettlementStage::AmountValidation),
+            (
+                OptionsError::ExceedsCollateral,
+                SettlementStage::AmountValidation,
+            ),
+            (
+                OptionsError::MathOverflow,
+                SettlementStage::AmountValidation,
+            ),
+        ];
+
+        for (error, expected_stage) in cases {
+            let diag = client.get_settlement_diagnostic(&option_id, &error);
+            assert_eq!(diag.option_id, option_id);
+            assert_eq!(diag.stage, expected_stage);
+            assert_eq!(diag.error_code, error as u32);
+            // Remediation must be non-empty.
+            assert!(!diag.remediation.to_string().is_empty());
+        }
     }
 }
