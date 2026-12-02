@@ -16,12 +16,24 @@ import {
 } from "../services/opportunityRankingService";
 import { getAssetConfigVersion } from "../services/zapQuote";
 import {
+  getYieldDisplayOperationId,
+  yieldDisplayOperationIdentity,
+} from "../middleware/yieldDisplayOperation";
+import {
+  createYieldDisplayOperationIdentity,
+  defaultYieldDisplayOperationManager,
+  type NetYieldDisplayPayload,
+} from "../../../shared/types/yieldDataDisplayOperation";
+import { getActiveComparisonConfig } from "./strategies";
+import {
   buildYieldDiagnostic,
   type YieldFailureStage,
 } from "../../../shared/types/yieldDiagnostics";
 import { logYieldFailure } from "../utils/yieldDiagnosticsLog";
 
 const yieldsRouter = Router();
+
+yieldsRouter.use(yieldDisplayOperationIdentity);
 
 /** Inclusive bounds for a fee/cost assumption in basis points (0% to 100%). */
 export const MIN_ASSUMPTION_BPS = 0;
@@ -45,6 +57,29 @@ export function parseAssumptionBps(value: unknown): number | null | undefined {
   return parsed;
 }
 
+yieldsRouter.get("/", async (req, res) => {
+  try {
+    // Strategy comparison assumptions (#1922): checked before any yield data
+    // is read, so a rejected request computes and caches nothing.
+    const assumptions = {
+      protocolFeeBps: parseAssumptionBps(req.query.protocolFeeBps),
+      vaultFeeBps: parseAssumptionBps(req.query.vaultFeeBps),
+      rebalanceCostBps: parseAssumptionBps(req.query.rebalanceCostBps),
+      slippageBps: parseAssumptionBps(req.query.slippageBps),
+    };
+    const outOfRange = (Object.entries(assumptions) as Array<[string, number | null | undefined]>)
+      .filter(([, value]) => value === null)
+      .map(([name]) => name);
+    if (outOfRange.length > 0) {
+      sendError(
+        res,
+        400,
+        "INVALID_ASSUMPTION",
+        `${outOfRange.join(", ")} must be between ${MIN_ASSUMPTION_BPS} and ${MAX_ASSUMPTION_BPS} bps.`,
+        { fields: outOfRange },
+      );
+      return;
+    }
 /** Marks the processing stage a failure happened in. */
 class YieldStageError extends Error {
   constructor(
@@ -73,6 +108,30 @@ function getRequestId(req: Request): string | undefined {
   return (req as unknown as { requestId?: string }).requestId;
 }
 
+    const checkedAssumptions = {
+      protocolFeeBps: assumptions.protocolFeeBps ?? undefined,
+      vaultFeeBps: assumptions.vaultFeeBps ?? undefined,
+      rebalanceCostBps: assumptions.rebalanceCostBps ?? undefined,
+      slippageBps: assumptions.slippageBps ?? undefined,
+    };
+    const { data: yields, cacheStatus } = await getYieldDataWithCacheStatus();
+    const configVersion = getAssetConfigVersion();
+    const hasCustomAssumptions = Object.values(assumptions).some((value) => value != null);
+    const operationId = getYieldDisplayOperationId(req);
+    const displayPayload: NetYieldDisplayPayload = {
+      scope: "net-yield",
+      grossApy: yields.reduce(
+        (sum, entry) => sum + (Number.isFinite(entry.totalApy) ? entry.totalApy : 0),
+        0,
+      ),
+      protocols: yields.map((entry) => ({
+        protocol: entry.protocolName,
+        grossApy: entry.totalApy,
+      })),
+      assumptions: hasCustomAssumptions ? checkedAssumptions : undefined,
+      configVersion,
+    };
+    const computePayload = async () => Promise.all(yields.map(async (entry) => {
 /** Fee assumption query parameters accepted by `GET /api/yields`. */
 const ASSUMPTION_PARAMS = [
   "protocolFeeBps",
@@ -209,6 +268,43 @@ yieldsRouter.get("/", async (req, res) => {
       // current response the client must refresh before submitting.
       configVersion: getAssetConfigVersion(),
     }));
+
+    let payload: Awaited<ReturnType<typeof computePayload>>;
+    if (operationId) {
+      const identity = createYieldDisplayOperationIdentity(displayPayload, { operationId });
+      const outcome = await defaultYieldDisplayOperationManager.executeYieldDisplay({
+        payload: displayPayload,
+        operationIdentity: identity,
+        currentState: null,
+        execute: computePayload,
+      });
+      if (!outcome.success) {
+        const statusCode =
+          outcome.errorCode === "YIELD_DISPLAY_OPERATION_IDENTITY_CONFLICT" ||
+          outcome.errorCode === "DUPLICATE_YIELD_DISPLAY_IN_PROGRESS"
+            ? 409
+            : outcome.errorCode === "YIELD_DISPLAY_VALIDATION_FAILED"
+              ? 422
+              : 500;
+        sendError(
+          res,
+          statusCode,
+          outcome.errorCode ?? "YIELD_DISPLAY_EXECUTION_FAILED",
+          outcome.error ?? "Unable to display yield data for this operation.",
+          undefined,
+          (req as unknown as { requestId?: string }).requestId,
+          outcome.isRecoverable,
+        );
+        return;
+      }
+      payload = outcome.result!;
+      if (outcome.replayed) {
+        res.setHeader("X-Yield-Display-Replayed", "true");
+      }
+    } else {
+      payload = await computePayload();
+    }
+
     res.setHeader(
       "Cache-Control",
       `public, max-age=${CURRENT_YIELDS_TTL_SECONDS}, stale-while-revalidate=30`,
@@ -222,6 +318,17 @@ yieldsRouter.get("/", async (req, res) => {
     logYieldFailure(diagnostic, error instanceof YieldStageError ? error.cause : error);
     // One response only: a second write after sendError threw
     // ERR_HTTP_HEADERS_SENT and hid the original failure (#1922).
+    if (!res.headersSent) {
+      sendError(
+        res,
+        500,
+        "YIELD_FETCH_FAILED",
+        "Unable to fetch yield data right now.",
+        undefined,
+        (req as unknown as { requestId?: string }).requestId,
+        true,
+      );
+    }
     if (res.headersSent) return;
     res.setHeader("Cache-Control", "no-store");
     res.status(500).json({
